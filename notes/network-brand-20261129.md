@@ -85,6 +85,7 @@
 - 本地 `python -m http.server 8766` 验证：桌面 1440 与移动 390 视口 `scrollWidth == clientWidth`（1440/1425 与 390/390），无横向溢出；截图 `.tmp/site-desktop2.png`、`.tmp/site-mob-cdp.png`。
 - 演示区仍保留上一轮验收截图与回执，并在脚注注明“当前蓝橘界面见下方新界面”，没有把旧画面冒充新构建。
 - 提交 `9c861f2` 已推送到 `kanghelyu/kanghelyu.github.io` 的 `main`；Pages 构建状态 `built`，`https://kanghelyu.org/apps/dafeiyu/assets/demo/manager-navy.webp` 返回 200。
+- 发布 `v0.2.2+ci3` 后下载区更新到该版本，提交 `7e2253e`；Pages run `46273680841` 成功，线上页面版本行与 APK 直链均已复核（见第 8 节）。
 
 ## 7. 仍然缺失（不得宣称企业级已达成）
 
@@ -93,3 +94,27 @@
 - 未实现 UPnP/NAT-PMP/PCP、多网卡候选枚举、P2P IPv6 候选与多族打洞、中继池自动故障转移循环。
 - 未做 200 公里、跨运营商、弱网/丢包/限带宽、长稳或并发公网验收；模拟器与回环结果不构成实机/公网结论。
 - macOS/Linux 新配色与新图标的目视、签名/公证、Windows 代码签名仍未完成。
+
+## 8. 全端发布 v0.2.2+ci3（2026-11-29）
+
+- 发布 tag `v0.2.2+ci3` 指向提交 `d51205fb105720704458ab9b8f24385a7e9b323f`（tag 对象 `688b5ac63e21f6631049c62a00f66949bd8f8752`）。发布前 `main` 在 `256e0b7` 与 `d51205f` 的 CI 均为 Linux/Windows/macOS 三平台全绿（run `46270712102`、`46271105779`）。
+- GitHub Actions release run `46271527708` 全部作业成功：5 个 Rust 构建目标、Windows Inno 安装包（作业内执行静默安装、原位覆盖升级、卸载并检查残留）、Linux x86_64/arm64 DEB 与 RPM、macOS x86_64/arm64 PKG 与 DMG、Android 签名 APK/AAB，以及发布作业。
+- Release `v0.2.2+ci3` 为 latest、非预发布，恰好 10 个安装包资产；对 10 个直链逐一发 `Range: bytes=0-0` 请求均返回 HTTP 206。资产哈希（下载后本地计算）：
+
+| 资产 | 字节 | SHA-256 |
+| --- | --- | --- |
+| dafeiyu-0.2.2+ci3-windows-x86_64-setup.exe | 8,658,196 | `129d62d223bc75c8a79854181229e6bee622dd8fcdda8502c71ad84880e22728` |
+| dafeiyu-0.2.2+ci3-release.apk | 13,884,974 | `1f8d9c488f4885a09040da4542bcc62f763840f97700669b04075e94c2f73a0c` |
+| dafeiyu_0.2.2+ci3_amd64.deb | 12,449,862 | `f4f5e0e16547a809ec5a2cd48f0fc2daf272319fcc2857b03e04bee82073a39f` |
+| dafeiyu_0.2.2+ci3_arm64.deb | 12,084,254 | `6e282a1227983a01a42d12a0939df40c7344381297aa27a08d11417b9d9df812` |
+| dafeiyu-0.2.2+ci3-1.x86_64.rpm | 16,107,808 | `3a00cf846de852c06ac40c33f684079d16a010124af261092025e5c21eead143` |
+| dafeiyu-0.2.2+ci3-1.aarch64.rpm | 16,276,387 | `6e7df9a0e8ac9d018ca5e421ef540cd785cffc2a8e11ddab164caafc181b9c11` |
+| dafeiyu-0.2.2+ci3-macos-arm64-unsigned.dmg | 31,633,903 | `af185560b1b9046fe153d4005fb857194426b2e0463052bc2dc6b2ca92029682` |
+| dafeiyu-0.2.2+ci3-macos-arm64-unsigned.pkg | 19,095,024 | `e8f3414d9593600b27df6a569019f20cfc2e1b33bc2eaa2f71c1117ce50d5228` |
+| dafeiyu-0.2.2+ci3-macos-x86_64-unsigned.dmg | 33,485,420 | `96a34e6fdc0cc5acee6dd8023877bd90fa045dc4525ebaadcd24f8c3ce40dd40` |
+| dafeiyu-0.2.2+ci3-macos-x86_64-unsigned.pkg | 19,734,053 | `dde02496a98325ad45751d81b28d731435f9cc984c933d11025bc80704870cea` |
+
+- APK 校验：包名 `remote.dafeiyu`，versionCode 6，versionName 0.2.2（`aapt2 dump badging`）；`apksigner verify --print-certs` 通过，证书 `CN=Dafeiyu Remote, O=Dafeiyu Remote Project`，证书 SHA-256 `1ee8ac5891bca0e00d4f4029059c25a8060e796bc307d6ac07d307c73aaff3b8`。
+- macOS 资产名带 `-unsigned`，仍未做 Apple 签名与公证；Windows 安装包由 CI 的 MSVC 构建，字节数与本机 GNU 包（E26）不可直接比较。
+- 网页下载区已改为 v0.2.2+ci3（提交 `7e2253e`，Pages run `46273680841` 成功）：线上 `https://kanghelyu.org/apps/dafeiyu/` 的版本行为 v0.2.2+ci3，从页面取得的 APK 直链返回 206。
+- 边界：本轮未在物理 Windows/Android 设备上重装该 Release 包，未目视 macOS/Linux 安装器；公网中继、对称 NAT/CGNAT、200 公里与弱网长稳仍未验收，发布不等于这些场景已达成。

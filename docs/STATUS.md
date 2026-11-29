@@ -125,6 +125,19 @@
 | Windows Release 与覆盖安装 | `cargo build --release -p dfy-cli -p dfy-manager -p dfy-relay`；Inno Setup 图形向导安装 | 安装器 13,557,601 字节/SHA-256 `95361dbf…3407`；安装后 `dfy-manager.exe`=`a7984ff7…1a2a`、`dfy.exe`=`67af8ce2…f298`，与 Release 一致，CLI 报 0.2.2；安装版 Manager 蓝橘界面/图标/页脚已目视 | 静默安装在本环境被安全提示拦截后返回 0，未完成；未签名/公证 |
 | 介绍网页更新 | 本地 `python -m http.server 8766`；CDP 视口 1440/390 检查 | 全页改深蓝/橘色；新图标/favicon；首屏与“新界面”区块换本轮实拍；新增 IPv6/STUN/中继与一键重连说明；边界明写 CGNAT 与 200 公里未验收；页脚加版权行；`scrollWidth == clientWidth`（1440/1425、390/390），无横向溢出 | 已推送 `9c861f2`，Pages 构建 `built`，线上新图返回 200；未测手机真机与旧缓存；旧演示截图保留并标注为上一轮验收 |
 
+## E27：全端安装包发布 v0.2.2+ci3（2026-11-29）
+
+发布 tag `v0.2.2+ci3` 指向 `d51205fb105720704458ab9b8f24385a7e9b323f`；发布前 `main` 三平台 CI 全绿（`46270712102`、`46271105779`），GitHub Actions release run `46271527708` 的构建、Windows 安装 E2E、Linux DEB/RPM、macOS PKG/DMG、Android 签名 APK/AAB 与发布作业全部成功。
+
+| 项目 | 方法与结果 | 不能外推为 |
+| --- | --- | --- |
+| Release 资产 | Release `v0.2.2+ci3` 为 latest、非预发布，恰好 10 个安装包；10 个直链 `Range: bytes=0-0` 均返回 206；各资产字节数与 SHA-256 见 E26 记录第 8 节 | 未在物理设备重装该 Release 包；下载可用不等于安装/运行验收 |
+| Android 签名包 | `aapt2 dump badging`：`remote.dafeiyu`、versionCode 6、versionName 0.2.2；`apksigner verify --print-certs` 通过，证书 SHA-256 `1ee8ac5891bca0e00d4f4029059c25a8060e796bc307d6ac07d307c73aaff3b8` | 未做真机升级安装、Google Play 或厂商商店发布 |
+| macOS 包 | 资产名为 `-unsigned`：未做 Apple 签名与公证，首次打开仍需手动放行 | 不能称为已签名/已公证发布 |
+| 网页下载区 | `apps/dafeiyu/index.html` 更新为 v0.2.2+ci3（提交 `7e2253e`）；Pages run `46273680841` 成功；线上版本行与 APK 直链复核通过 | 未复核线上全部 10 个按钮的浏览器点击路径 |
+
+完整哈希、命令与边界见 [E26 证据记录第 8 节](../notes/network-brand-20261129.md#8-全端发布-v022ci32026-11-29)。公网中继、对称 NAT/CGNAT、200 公里、跨运营商与弱网长稳仍未验收。
+
 ## 进行中与明确未测
 
 | 范围 | 当前边界/下一步 |
