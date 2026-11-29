@@ -222,7 +222,6 @@ mod macos {
         static kSecValueData: CFTypeRef;
         static kSecReturnData: CFTypeRef;
         static kSecMatchLimit: CFTypeRef;
-        static kSecMatchLimitOne: CFTypeRef;
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
         fn SecItemUpdate(query: CFDictionaryRef, changes: CFDictionaryRef) -> i32;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> i32;

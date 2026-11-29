@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const SERVICE: &str = "remote.dafeiyu.host";
+#[cfg(windows)]
 const WINDOWS_TASK: &str = "\\DafeiyuRemoteHost";
 #[cfg(target_os = "linux")]
 const SYSTEMD_UNIT: &str = "dfy-host.service";
@@ -785,21 +786,21 @@ fn process_matches(record: &PidRecord) -> Result<bool> {
         ensure!(!command.is_empty(), "无法读取存活 Linux Host 的命令行");
         let args: Vec<&str> = command
             .split(|byte| *byte == 0)
-            .map(|arg| Ok(std::str::from_utf8(arg).context("Linux Host 命令行不是 UTF-8")?))
+            .map(|arg| std::str::from_utf8(arg).context("Linux Host 命令行不是 UTF-8"))
             .collect::<Result<_>>()?;
-        return Ok(unix_arguments_match_config(
+        Ok(unix_arguments_match_config(
             &args,
             Path::new(&record.config),
-        ));
+        ))
     }
     #[cfg(target_os = "macos")]
     {
         let args = process_arguments(record.pid)?;
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        return Ok(unix_arguments_match_config(
+        Ok(unix_arguments_match_config(
             &args,
             Path::new(&record.config),
-        ));
+        ))
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -816,6 +817,7 @@ fn unix_arguments_match_config(args: &[&str], config: &Path) -> bool {
             .any(|pair| pair[0] == "--config" && same_path(pair[1], config))
 }
 
+#[cfg(any(windows, test))]
 fn windows_arguments_match_config(args: &[String], config: &Path) -> bool {
     args.windows(2).any(|pair| pair == ["host", "run"])
         && args.iter().enumerate().any(|(index, arg)| {
@@ -831,6 +833,7 @@ fn windows_arguments_match_config(args: &[String], config: &Path) -> bool {
 
 /// Parse the documented Windows CommandLineToArgvW quoting rules without shell
 /// evaluation. Backslashes only escape a following quote or each other.
+#[cfg(any(windows, test))]
 fn split_windows_command_line(command: &str) -> Result<Vec<String>> {
     let chars: Vec<char> = command.chars().collect();
     let mut args = Vec::new();
@@ -897,19 +900,17 @@ fn process_identity_matches(record: &PidRecord) -> Result<bool> {
         if record.start_ticks.is_none() || record.boot_id.is_none() {
             return Ok(false);
         }
-        return Ok(
+        Ok(
             process_start_ticks(record.pid)? == record.start_ticks.expect("checked above")
                 && linux_boot_id()? == record.boot_id.clone().expect("checked above"),
-        );
+        )
     }
     #[cfg(target_os = "macos")]
     {
         if record.start_time.is_none() {
             return Ok(false);
         }
-        return Ok(
-            process_start_time(record.pid)? == record.start_time.clone().expect("checked above")
-        );
+        Ok(process_start_time(record.pid)? == record.start_time.clone().expect("checked above"))
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -930,9 +931,9 @@ fn process_executable(pid: u32) -> Result<Option<String>> {
     #[cfg(target_os = "linux")]
     {
         match fs::read_link(format!("/proc/{pid}/exe")) {
-            Ok(path) => return Ok(Some(path.to_string_lossy().into_owned())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Ok(path) => Ok(Some(path.to_string_lossy().into_owned())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
         }
     }
     #[cfg(windows)]
@@ -975,9 +976,9 @@ fn process_executable(pid: u32) -> Result<Option<String>> {
             }
             return Err(error).context("读取 macOS Host 可执行文件失败");
         }
-        return Ok(Some(
+        Ok(Some(
             String::from_utf8_lossy(&buffer[..length as usize]).into_owned(),
-        ));
+        ))
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -1469,7 +1470,7 @@ fn startup_registration(config: &Path) -> Result<Option<bool>> {
             "host run --config {}",
             systemd_quote(&config.to_string_lossy())?
         );
-        return Ok(Some(unit.contains(&expected)));
+        Ok(Some(unit.contains(&expected)))
     }
     #[cfg(target_os = "macos")]
     {
@@ -1478,7 +1479,7 @@ fn startup_registration(config: &Path) -> Result<Option<bool>> {
             "<string>{}</string>",
             xml_escape(&config.to_string_lossy())?
         );
-        return Ok(Some(plist.contains(&expected)));
+        Ok(Some(plist.contains(&expected)))
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -1789,6 +1790,7 @@ fn startup_registered() -> Result<bool> {
 
 /// Extract the first Task Scheduler Arguments element. Real schtasks /XML output
 /// keeps quote characters literal in element text; only XML entities are decoded.
+#[cfg(any(windows, test))]
 fn windows_task_arguments(xml: &str) -> Result<Option<String>> {
     let Some(start) = xml.find("<Arguments") else {
         return Ok(None);
@@ -1817,6 +1819,7 @@ fn windows_task_arguments(xml: &str) -> Result<Option<String>> {
     decode_xml_entities(raw).map(Some)
 }
 
+#[cfg(any(windows, test))]
 fn decode_xml_entities(text: &str) -> Result<String> {
     let mut decoded = String::new();
     let mut rest = text;
@@ -1866,6 +1869,7 @@ fn xml_escape(text: &str) -> Result<String> {
         .replace('\'', "&apos;"))
 }
 
+#[cfg(any(windows, test))]
 fn windows_task_xml(exe: &Path, config: &Path) -> Result<String> {
     let exe_text = exe.to_string_lossy();
     let cwd = exe_text
