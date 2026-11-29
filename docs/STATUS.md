@@ -4,7 +4,7 @@
 
 项目已有Windows采集/编解码/显示、共享协议/会话、P2P、中继、输入/剪贴板/文件等代码。本轮已把认证v2、Relay槽位/重放修补、Linux X11输入与剪贴板接入测试，并新增真实QUIC安全负测、安全会话迁移运行时、接收端质量反馈闭环、Linux隔离Xvfb虚拟显示，以及Windows WGC优先/DXGI初始化回退采集；三端续验修复了Windows延迟采集的显示器漂移/编码尺寸不一致、软件MFT静止桌面首帧不输出、Android宿主按钮包覆盖指针坐标和Android查看端点击前不移动指针，并用当前Debug二进制/APK重测可见画面与返回输入。**Windows/macOS独立虚拟显示、Android独立多虚拟屏、Wayland、完整设备发现/设置/会话工具和全平台安装验收仍未完成；本轮Manager/Viewer/Android原生UI打磨及已验证范围见STATUS，不能称完整生态已交付。**
 
-本阶段在 HEAD `08fafb58f669506bc10d71f2b5098e1d09f769cf` 之上保留未提交改动，新增连接设备保存、后台 Host/登录自启动、Windows 交互桌面门控与 Android 保活接线；结果集中记为 [E25](../notes/connection-background-lifecycle-20261129.md)。Windows 最终 Rust 回归为 54 组 / 629 passed / 0 failed / 8 ignored，0.2.2 GNU Release 安装器已覆盖安装到本机并完成已安装版本、哈希、快捷方式与 Manager 实际界面验收；这仍不是签名发布、全平台安装或物理真机验收。
+本阶段改动已提交并推送为 `02a107c782ad60a010f6a4069212b8eb540a10e0`（`main`，父提交 `08fafb58f669506bc10d71f2b5098e1d09f769cf`），新增连接设备保存、后台 Host/登录自启动、Windows 交互桌面门控与 Android 保活接线；结果集中记为 [E25](../notes/connection-background-lifecycle-20261129.md)。Windows 最终 Rust 回归为 54 组 / 629 passed / 0 failed / 8 ignored，0.2.2 GNU Release 安装器已覆盖安装到本机并完成已安装版本、哈希、快捷方式与 Manager 实际界面验收；这仍不是签名发布、全平台安装或物理真机验收。
 
 完整目标见[需求入口](requirements/INDEX.md)，逐项差距见[功能矩阵](FEATURE-MATRIX.md)，竞品资料见[官方比较](research/FEATURE-COMPARISON.md)，本地UU制品观察见[去敏报告](research/UU-OBSERVED-FEATURES.md)。
 
@@ -96,7 +96,7 @@
 
 ## E25：连接保存、后台 Host 与平台生命周期（2026-11-29）
 
-完整命令、产物哈希与边界见 [E25 证据记录](../notes/connection-background-lifecycle-20261129.md)。本阶段所有结果均对应 HEAD `08fafb58f669506bc10d71f2b5098e1d09f769cf` 之上的未提交改动。
+完整命令、产物哈希与边界见 [E25 证据记录](../notes/connection-background-lifecycle-20261129.md)。本阶段所有结果均对应提交 `02a107c782ad60a010f6a4069212b8eb540a10e0`（父提交 `08fafb58…`）中的代码。
 
 | 项目 | 命令/方法与环境 | 结果 | 不能外推为 |
 | --- | --- | --- | --- |
@@ -111,7 +111,7 @@
 
 ## E26：蓝橘品牌、四端页脚与自适应网络路径（2026-11-29）
 
-完整命令、产物哈希与边界见 [E26 证据记录](../notes/network-brand-20261129.md)。所有结果对应当前未提交改动；不是 200 公里公网、两台独立物理设备或企业 SLA 验收。
+完整命令、产物哈希与边界见 [E26 证据记录](../notes/network-brand-20261129.md)。所有结果均对应提交 `02a107c782ad60a010f6a4069212b8eb540a10e0`（已推送到 `origin/main`）；不是 200 公里公网、两台独立物理设备或企业 SLA 验收。
 
 | 项目 | 命令/方法与环境 | 结果 | 不能外推为 |
 | --- | --- | --- | --- |

@@ -1,6 +1,6 @@
 # 连接保存、后台被控端与平台生命周期验收（E25）
 
-记录日期：2026-11-29。代码基线：`08fafb58f669506bc10d71f2b5098e1d09f769cf`（`feat(ui): allow 6-char passwords and simplify manager login flow`）之上的未提交改动。本文记录本阶段实现、最终回归和本机 Windows 安装验收；未覆盖的真机、自启动恢复、锁屏、签名与公开发布边界继续保留。
+记录日期：2026-11-29。代码基线：`08fafb58f669506bc10d71f2b5098e1d09f769cf`（`feat(ui): allow 6-char passwords and simplify manager login flow`）；本阶段改动已提交为 `02a107c782ad60a010f6a4069212b8eb540a10e0` 并推送到 `origin/main`。本文记录本阶段实现、最终回归和本机 Windows 安装验收；未覆盖的真机、自启动恢复、锁屏、签名与公开发布边界继续保留。
 
 ## 1. 实现范围
 
@@ -58,7 +58,7 @@ Manager 的旧设备/中继文件采用 `create-new` 迁移，目标已存在时
 
 ### 2.1 Windows 隔离 Host 生命周期
 
-环境：Windows 11 x64，当前未提交源码构建的 Debug `target/debug/dfy.exe` / `dfy-manager.exe`。测试目录 `.tmp/lifecycle-integration-20261129`，使用合成会话口令与 `127.0.0.1:32123`；合成口令不在本文复述。
+环境：Windows 11 x64，本轮源码构建的 Debug `target/debug/dfy.exe` / `dfy-manager.exe`。测试目录 `.tmp/lifecycle-integration-20261129`，使用合成会话口令与 `127.0.0.1:32123`；合成口令不在本文复述。
 
 可复核入口：
 
