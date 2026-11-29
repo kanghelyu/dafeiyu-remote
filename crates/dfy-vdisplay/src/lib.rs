@@ -102,6 +102,8 @@ pub mod capability {
     pub const MULTI_MONITOR: u32 = 1 << 0;
     /// Resolution / refresh / DPI can be changed on a live display.
     pub const DYNAMIC_MODES: u32 = 1 << 1;
+    /// Framebuffer geometry can change, possibly by recreating the managed display.
+    pub const GEOMETRY: u32 = 1 << 4;
     /// The backend can report monitor arrival / departure / mode-change events.
     pub const HOTPLUG_EVENTS: u32 = 1 << 2;
     /// The backend can expose an HDR-capable virtual monitor.

@@ -210,6 +210,21 @@ pub(crate) fn select_monitor(monitor_index: u32) -> Result<(MonitorInfo, HMONITO
     ))
 }
 
+pub(crate) fn select_monitor_by_name(name: &str) -> Result<(MonitorInfo, HMONITOR)> {
+    ensure_com_initialized()?;
+    let outputs = enumerate_outputs()?;
+    let (id, selected) = outputs
+        .into_iter()
+        .enumerate()
+        .find(|(_, output)| utf16_array_to_string(&output.desc.DeviceName) == name)
+        .ok_or_else(|| anyhow!("desktop monitor {name} is no longer attached"))?;
+    let primary = is_primary(&selected.desc);
+    Ok((
+        selected.monitor_info(id as u32, primary, effective_dpi(selected.desc.Monitor)),
+        selected.desc.Monitor,
+    ))
+}
+
 /// A DXGI Desktop Duplication capturer.
 ///
 /// **Not `Send`**: the COM / D3D11 objects it owns are bound to the thread that
@@ -241,16 +256,26 @@ impl DxgiCapturer {
     /// every other method, from the same thread.
     pub fn new(monitor_index: u32) -> Result<Self> {
         ensure_com_initialized()?;
-
         let outputs = enumerate_outputs()?;
-        if outputs.is_empty() {
-            return Err(anyhow!("no desktop-attached DXGI output found"));
-        }
         let selected = outputs
             .into_iter()
             .nth(monitor_index as usize)
             .ok_or_else(|| anyhow!(CaptureError::NoSuchMonitor(monitor_index)))?;
+        Self::new_output(selected, monitor_index)
+    }
 
+    /// Creates a capturer for the monitor identified by its stable device name.
+    pub fn new_for_monitor(monitor: &MonitorInfo) -> Result<Self> {
+        ensure_com_initialized()?;
+        let outputs = enumerate_outputs()?;
+        let selected = outputs
+            .into_iter()
+            .find(|output| utf16_array_to_string(&output.desc.DeviceName) == monitor.name)
+            .ok_or_else(|| anyhow!("desktop monitor {} is no longer attached", monitor.name))?;
+        Self::new_output(selected, monitor.id)
+    }
+
+    fn new_output(selected: DesktopOutput, monitor_index: u32) -> Result<Self> {
         // SAFETY: the adapter/output interfaces are alive in `selected`; the
         // D3D11 device is created on the same adapter as the output, as
         // required by DuplicateOutput.

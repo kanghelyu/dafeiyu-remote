@@ -6,14 +6,12 @@ use std::io::{self, BufRead, IsTerminal};
 
 use anyhow::{ensure, Context, Result};
 use clap::Args;
+use dfy_transport::{validate_session_password, MAX_PASSWORD_BYTES};
 use zeroize::Zeroizing;
-
-const MIN_PASSWORD_BYTES: usize = 6;
-const MAX_PASSWORD_BYTES: usize = 1024;
 
 #[derive(Args)]
 pub struct PasswordArgs {
-    /// Session passphrase (6+ bytes); prefer hidden terminal entry or --password-stdin.
+    /// Session passphrase (6+ characters); prefer hidden entry or --password-stdin.
     #[arg(long, value_name = "SECRET", conflicts_with = "password_stdin")]
     password: Option<String>,
     /// Read one passphrase line from stdin, without echoing or saving it.
@@ -52,11 +50,7 @@ pub struct SessionPassword(Zeroizing<String>);
 
 impl SessionPassword {
     pub(crate) fn new(value: Zeroizing<String>) -> Result<Self> {
-        ensure!(
-            (MIN_PASSWORD_BYTES..=MAX_PASSWORD_BYTES).contains(&value.len())
-                && !value.trim().is_empty(),
-            "会话口令至少 6 位（6–1024 字节），且不能全为空白"
-        );
+        validate_session_password(value.as_str())?;
         Ok(Self(value))
     }
 
@@ -124,6 +118,8 @@ mod tests {
         assert!(!format!("{password:?}").contains(password.expose()));
         assert!(SessionPassword::new(Zeroizing::new("123456".into())).is_ok());
         assert!(SessionPassword::new(Zeroizing::new("12345".into())).is_err());
+        assert!(SessionPassword::new(Zeroizing::new("😀😀😀".into())).is_err());
+        assert!(SessionPassword::new(Zeroizing::new("éééééé".into())).is_ok());
         assert!(SessionPassword::new(Zeroizing::new(" ".repeat(6))).is_err());
         assert!(SessionPassword::new(Zeroizing::new("x".repeat(1025))).is_err());
     }

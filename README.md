@@ -1,28 +1,29 @@
 # 大肥鱼远程 / Dafeiyu Remote
 
 > 一个完全自研、跨平台（Windows / macOS / Linux / Android）的远程桌面与设备协作工具。
-> 低延迟串流、P2P 直连、键鼠/剪贴板/文件互通，从协议到驱动全部干净实现。
+> 低延迟串流、P2P 直连、键鼠/剪贴板/文件互通，协议与核心实现独立。
 
-**状态：早期开发中（v0.1 roadmap → MVP = Win↔Win 全链路）。** 暂无可用发行版，欢迎围观与提 issue。
+**状态：v0.2.2 开发中。** 当前版本聚焦简化连接、设备保存、后台被控端与平台生命周期；仍有明确的真机、跨物理机、公网、长稳、MSRV 与安装发布验收缺口，不能作为发行说明。
 
 ## 为什么做它
 
-现有远控产品要么闭源、要么四端体验割裂；我们希望有一套**协议公开、实现可审计、四端一致**的远控基础设施：
+现有远控产品要么闭源、要么四端体验割裂；我们希望有一套**协议公开、实现可审计、四端边界一致**的远控基础设施：
 
 - **快**：QUIC + DATAGRAM 承载视频/音频，应用层 FEC，自适应码率，目标 1080p60 / 局域网 4:4:4。
 - **直连**：自研 ICE-lite 打洞 + 自有 relay 中继兜底，不依赖第三方信令。
 - **安全**：TLS 1.3 + 设备 Ed25519 身份绑定，relay 零知识；默认最小权限。
-- **全平台**：Windows / macOS / Linux 作为被控与主控；Android 作为主控（被控后续版本）。
+- **四端角色**：Windows / macOS / Linux 已接主控端与被控端原生代码；Android 已接 Kotlin/JNI 主控端与被控端。macOS 的 TCC 后实屏/输入、Android 真机与独立多屏仍未验收，Wayland 不支持。
 - **可扩展**：能力矩阵协商，新老客户端可混连；协议规范独立发布，鼓励第三方实现。
 
 ## 架构一览
 
 ```
-┌──────────── Client (主控) ────────────┐        ┌──────────── Agent (被控) ────────────┐
-│ UI(Flutter)  ← 外部纹理视频帧          │        │ 采集(DXGI/ScreenCaptureKit/PipeWire) │
-│ dfy-session (会话/输入/剪贴板/文件)     │  QUIC  │ 编码(NVENC/AMF/QSV/VideoToolbox)     │
-│ dfy-transport (quinn/TLS1.3/DATAGRAM)  │◄──────►│ dfy-input (SendInput/VHF/…)          │
-└───────────────┬───────────────────────┘        └───────────────┬──────────────────────┘
+┌──────────── 主控端（原生 UI） ────────────┐        ┌──────────── 被控端（原生 UI/服务） ───────┐
+│ 桌面 winit/softbuffer Viewer              │        │ 桌面 Agent / Android Kotlin 前台服务      │
+│ Android Viewer                            │        │ 采集(DXGI/WGC/ScreenCaptureKit/X11/投影)  │
+│ dfy-session (会话/输入/剪贴板/文件)        │  QUIC  │ 编码(NVENC/AMF/QSV/VideoToolbox/MediaCodec)│
+│ dfy-transport (quinn/TLS1.3/DATAGRAM)     │◄──────►│ dfy-input (SendInput/CGEvent/X11/无障碍)   │
+└───────────────┬───────────────────────────┘        └───────────────┬─────────────────────────┘
                 │ 信令(WSS)/候选交换                               │
         ┌───────▼────────┐                                ┌───────▼────────┐
         │ RDV 信令/ID 服务 │◄──── relay（零知识中继，UDP） ──►│ RDV / relay    │
@@ -30,23 +31,29 @@
 ```
 
 - 协议规范：[`spec/DFYP-v1.md`](spec/DFYP-v1.md)（Apache-2.0 / CC-BY-4.0 发布）
-- 代码实现：Rust 内核（`crates/`）+ Flutter 四端 UI（规划中）
+- UI：桌面 Manager 为 `eframe`/`egui`，Viewer 为 `winit`/`softbuffer`；Android 为 Kotlin/JNI。已移除 Flutter 规划，不再描述为四端 UI 方案。
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
-| `crates/` | Rust workspace：协议、传输、NAT、采集、编解码、输入、剪贴板、文件、虚拟屏、会话、CLI 与 `dfy-manager` 图形面板 |
+| `crates/` | Rust workspace：协议、传输、NAT、采集、编解码、输入、剪贴板、文件、虚拟屏、会话、CLI、安全存储、Host 生命周期、`dfy-manager` 与 `dfy-ui` |
+| `android/` | Android Kotlin/JNI 主控端与被控端、MediaProjection 前台服务及设备保存 |
 | `spec/` | 自研协议规范（DFYP/1） |
 | `design/` | 产品与架构设计文档 |
-| `apps/` | 四端 UI（Flutter，脚手架规划中） |
 | `research/` | 逆向/调研笔记（**仅本地保留，不随仓库发布**） |
 
-## 图形化管理面板
+## 图形化管理面板与简化连接
 
-`dfy-manager` 使用 eframe/egui 原生桌面部件，提供设备、Agent、中继、虚拟显示和诊断五页。
-设备页支持地址/口令直连、收藏与搜索；Agent 页支持受控启停；中继和虚拟显示操作在后台执行，
-口令只经 stdin 传给子进程，不写入设备书签。默认窗口为 1120×720，窄窗口自动折叠侧栏。
+`dfy-manager` 使用 eframe/egui 原生桌面部件，提供设备、被控端、中继、虚拟显示和诊断五页。设备页可直接填写主机地址与会话口令，也支持粘贴“地址 会话口令”；连接时可选择记住会话口令，之后一键重连。设备支持收藏、重命名、删除，收藏优先并按最近使用排序。
+
+设备元数据持久化；只有选择记住时才将会话口令交给系统安全存储：Windows DPAPI、macOS Keychain、Linux `secret-tool`。档案不保存明文口令；解密或校验失败会回到口令输入。未勾选记住时不保存会话口令。Manager 默认数据根为：
+
+- Windows：`%LOCALAPPDATA%/Dafeiyu Remote`；
+- macOS：`~/Library/Application Support/Dafeiyu Remote`；
+- Linux：绝对 `XDG_CONFIG_HOME/Dafeiyu Remote`，否则 `~/.config/Dafeiyu Remote`。
+
+旧设备/中继文件以 `create-new` 方式迁移，不覆盖已有目标。旧 `dfy-host.toml` 不自动迁移或重加密，因为 canonical config path 参与 DPAPI account 绑定。
 
 ```bash
 cargo run -p dfy-manager -- --config ./dfy-relay-profiles.toml --devices ./dfy-devices.toml
@@ -54,19 +61,47 @@ cargo run -p dfy-manager -- --config ./dfy-relay-profiles.toml --devices ./dfy-d
 cargo run -p dfy-manager -- --config ./dfy-relay-profiles.toml --tab diagnostics
 ```
 
-Windows 11 已实测五页渲染、设备保存和本机 Agent 启停；Relay 完整 GUI 流程、窄窗口/多 DPI、
-Linux/macOS 交互桌面及 Rust 1.75 依赖构建仍未验收，详见 `notes/manager-ui-20261127.md`。
+Windows 11 已实际检查 Manager 页面渲染，并在隔离配置下验证后台被控端保存/恢复口令、启动与停止；Linux/macOS 新 UI、高 DPI 与真实用户安装路径仍未完整验收。会话口令策略为至少 6 个 Unicode 标量、最多 1024 个 UTF-8 字节、非全空白；生成口令仍为高熵随机值。详见 [E25 记录](notes/connection-background-lifecycle-20261129.md)。
 
-## 文件传输（控制端 → Agent）
+## 后台被控端与登录自启动
 
-控制端把本地文件/目录发给 Agent，Agent 落到指定目录；协议见 `design/024-file-transfer.md`，
+Manager 的“被控端”页可在前台运行，也可保存加密 Host 配置后后台运行；Host 操作由后台线程执行，不阻塞 UI。后台进程脱离 Manager，关闭管理端后仍可运行。CLI 提供：
+
+```bash
+# 1) 加密保存；会话口令只从 stdin 读取，不出现在命令行
+printf '%s\n' "$DFY_HOST_PASSWORD" | dfy host save --config ./dfy-host.toml \
+  --host 127.0.0.1 --port 21116 --password-stdin
+
+# 2) 前台运行，或脱离 Manager 后台运行
+dfy host run --config ./dfy-host.toml
+dfy host start --config ./dfy-host.toml
+dfy host status --json --config ./dfy-host.toml
+dfy host stop --config ./dfy-host.toml
+
+# 3) 可选：当前用户登录后自启动（不是登录前服务）
+dfy host startup enable --config ./dfy-host.toml
+dfy host startup status
+dfy host startup disable --config ./dfy-host.toml
+```
+
+Windows 以每用户计划任务实现登录自启动和异常重启；Linux 使用用户 systemd；macOS 使用 LaunchAgent。均为当前用户、登录后机制，不提供登录前或 Secure Desktop 控制。Windows 隔离验收未修改真实用户启动项/服务；三平台真实登录、注销、异常恢复与权限边界仍待分别验证。
+
+## 平台安全与保活边界
+
+- **Windows 锁屏**：只读检查当前输入桌面，仅 `Default` 可用；非交互桌面暂停采集、拒绝输入并清理按住状态，恢复时请求关键帧。不切换桌面、不注入 Secure Desktop、不绕过 UAC/UIPI；尚无物理锁屏实测。
+- **Android 被控端**：可选开机提醒只发通知，不自动恢复采集；`WAKE_LOCK` 与 `mediaProjection` typed foreground service、常驻通知已接入。Android 14+ 使用前台服务类型，Android 15+ 对开机启动 `mediaProjection` 有限制；重启/进程死亡后必须重新授权。无障碍手势不等于安全锁屏控制，真机与厂商保活未验收。
+- **Android 设备保存**：设备元数据与 AndroidKeyStore AES-GCM 密文分开保存，最多 64 台设备，支持收藏/重命名/删除/一键重连；备份关闭。解密或校验失败时重新输入会话口令。
+
+## 文件传输（主控端 → Agent）
+
+主控端把本地文件/目录发给 Agent，Agent 落到指定目录；协议见 `design/024-file-transfer.md`，
 v1 复用 control 流（256 KiB/块，按 16 MiB 或 64 块回 Ack，BLAKE3 校验，原子落盘 `.dfy-part` → rename）。
 
 ```bash
 # Agent：开启接收目录（不存在会自动创建）
 printf '%s\n' 'example-passphrase-change-me' | cargo run --release -p dfy-cli -- agent --port 21116 --password-stdin --recv-dir ./incoming
 
-# 控制端：发送文件（可多次 --send-file，目录会被展开递归发送）
+# 主控端：发送文件（可多次 --send-file，目录会被展开递归发送）
 printf '%s\n' 'example-passphrase-change-me' | cargo run --release -p dfy-cli -- view --addr 127.0.0.1:21116 --password-stdin --seconds 15 \
   --send-file ./report.pdf --send-file ./screenshots/
 ```
@@ -84,7 +119,7 @@ dfy view --addr 127.0.0.1:21116 --audio-in --volume 50 --mute
 ```
 
 无输入设备的机器可用 `--audio-out --audio-test-tone` 发合成正弦波验收链路；
-这**不是**真实麦克风采集。当前没有抖动缓冲、丢包补偿或回声消除。
+这**不是**真实麦克风采集。当前已接入 100ms 抖动缓冲、音量与静音，但仍无丢包补偿或回声消除；真实麦克风、设备输出听感与跨机长稳未验收。
 
 ## 经中继连接（防火墙友好的兜底路径）
 
@@ -107,7 +142,7 @@ printf '%s\n' 'example-passphrase-change-me' | dfy view --relay relay.example.co
 ```
 
 `--relay-tag` 在使用 `--relay` 时必填，并不再从会话口令派生。实际部署应使用随机生成的 16 字节 tag；
-口令至少 16 字节，推荐用 `--password-stdin` 或交互式隐藏输入，不要使用命令行明文参数。
+会话口令至少 6 个 Unicode 标量、UTF-8 不超过 1024 字节且非全空白，推荐用 `--password-stdin` 或交互式隐藏输入，不要使用命令行明文参数。
 
 实测（本机回环中继、6 秒）：视频 DATAGRAM 359、重组帧 60、关键帧 1、解析失败 0、
 RTT 0.41 ms；剪贴板 24.55 KiB 分块闭环。设计细节见 `design/022-relay-client.md`。
@@ -133,7 +168,7 @@ dfy view --p2p --peer <被控IP:21120> --p2p-port 21121 --seconds 10
 
 ## 构建与自测
 
-前置：Rust stable（Windows 建议 `x86_64-pc-windows-gnu` + mingw-w64，或 msvc + VS Build Tools）。
+前置：Rust stable。`Cargo.toml` 仍声明 MSRV 1.75，但当前锁定依赖中有 94 个声明更高 Rust 版本，本机只有 rustc/cargo 1.100 且无 1.75 工具链；**MSRV 1.75 尚未验收，当前依赖与该声明不一致**。本阶段 Windows 最终 Rust 回归为 54 个测试/文档组、629 passed、0 failed、8 ignored；Manager 19 项测试、strict Clippy `-D warnings` 与 fmt 通过，日志见 `.tmp/windows-current-20261129/rust-final-validation.log`。
 
 ```bash
 cargo build --workspace
@@ -166,7 +201,7 @@ cargo run -p dfy-cli -- view --addr 127.0.0.1:21116 --password-stdin --control -
   其它平台默认 `mjpeg`（纯 Rust，无系统编解码依赖，逐帧关键帧、丢包只损单帧）。
 - Linux 被控端（X11 GetImage 采集 + MJPEG）代码已就绪；Linux 原生 X11 输入注入与剪贴板测试已通过，完整跨机远控链路仍未验证。
 - `--fps` 支持 1–120；`--bitrate` 是用户上限。连接建立后，接收端每 500ms 发送实际视频流量反馈，Agent 结合 RTT/丢包调整分辨率、帧率和码率；调整失败会回滚编码器。
-- 安全默认：Agent 只监听 `127.0.0.1`，输入注入、剪贴板和文件接收均需显式启用；对外监听时必须显式指定 `--host 0.0.0.0`。口令没有默认值，长度须为 16–1024 字节。
+- 安全默认：Agent 只监听 `127.0.0.1`，输入注入、剪贴板和文件接收均需显式启用；对外监听时必须显式指定 `--host 0.0.0.0`。会话口令没有默认值，至少 6 个 Unicode 标量、UTF-8 不超过 1024 字节且非全空白。
 
 实测（本机 2800×1840 桌面，6 秒）：398 个视频 DATAGRAM / 401 KiB、60 帧重组、24 帧解码、0 解析失败、RTT 0.571 ms；首帧转 PNG 后是真实桌面画面。详见 [design/014-real-pipeline-verified.md](design/014-real-pipeline-verified.md)。
 
@@ -226,11 +261,18 @@ cargo run --release -p dfy-cli -- view --addr 127.0.0.1:21116 --password-stdin -
 | 上屏 UI（winit 窗口） | ✅ `view --ui [--fullscreen]`：帧渲染、键鼠/滚轮回传、与本地捕获互斥（同机自测会看到 Droste 递归假象，见 design/026 §7.2） |
 | 跨平台软件编码（MJPEG 兜底） | ✅ 纯 Rust，编解码往返单测通过 |
 | Linux 采集/输入/剪贴板（X11） | 🚧 Xvfb后端测试已执行；跨机与真实桌面应用未验收；Wayland不支持 |
-| 文件传输（控制端 → Agent） | ✅ 实机 3 MiB SHA-256 一致；目录/续传/策略已实现 |
+| 文件传输（主控端 → Agent） | ✅ 实机 3 MiB SHA-256 一致；目录/续传/策略已实现 |
 | Linux无头虚拟显示（隔离Xvfb） | 🚧 创建/多屏/选定端点采集与输入/调整/销毁后端测试通过；Release和真实DEB已验Agent→View及退出清理，活动杀Xvfb后188/188解码、0失败，输入换端点真实重连通过；非OS扩展显示器，网络输入/跨机/长稳未验收 |
 | Windows虚拟显示（IddCx） | 🚧 用户态IOCTL与驱动骨架；驱动像素路径、签名、DXGI接线未完成 |
-| macOS / Android | 🚧 Android Kotlin/JNI双角色已编译并有模拟器单屏镜像；macOS原生双角色与两平台独立多屏未完成 |
-| Flutter 四端 UI | ⏳ 规划中 |
+| 桌面 Manager 连接与设备保存 | 实现/部分验收：eframe/egui 原生五页；主机地址/会话口令直连、记住口令、一键重连、收藏/重命名/删除已接线；Windows DPAPI、macOS Keychain、Linux secret-tool。Windows 隔离验收通过，macOS/Linux 实机未验，见 E25 |
+| 后台被控端与登录自启动 | 实现/部分验收：`dfy host save/run/start/stop/status/startup`；加密恢复、后台运行、Windows 计划任务/Linux 用户 systemd/macOS LaunchAgent 已接线。Windows 仅验证隔离配置启停，未改真实启动项；登录/异常重启三平台未验 |
+| Windows 锁屏与交互桌面 | 实现/未实测：只读检测，仅 Default 可用；非交互桌面暂停采集/拒绝输入/清理按住状态，恢复请求关键帧。不绕过 UAC/UIPI；无物理锁屏实测 |
+| macOS / Android | 🚧 Android Kotlin/JNI 双角色已编译并有模拟器镜像；macOS 原生双角色代码与模块测试已有记录，TCC 后实屏/输入及两平台独立多屏未完成 |
+| Android 保活与授权 | 实现/未实测：可选开机提醒、WAKE_LOCK、mediaProjection typed foreground service/常驻通知已接入；Android 14+ 类型与 Android 15+ 开机启动限制已考虑。重启/进程死亡必须重新授权；真机/厂商保活未验 |
+| Android 当前 Debug 包 | 构建/单测通过：9 类 40 tests / 0 failures / 0 errors / 0 skipped，lint 0 errors / 28 warnings；APK 15,125,936 字节，SHA-256 `ebf124943c82de0546f9e59dc37095aa2d6cec86e52818ba70fe37ae155e49dd`。最后仅改文案重建，旧哈希 UI 截图不属于本包 |
+| MSRV 1.75 | 未解决：声明仍为 1.75，但 94 个锁定依赖要求更高版本；本机仅 rustc/cargo 1.100，无 1.75 工具链 |
+| Windows 新安装验收 | 进行中：更新前 0.2.0 与旧哈希已留档，新安装结果待补；不代表签名、公证或公开发布 |
+| 原生四端 UI | 实现/部分验收：桌面 eframe/egui Manager + winit/softbuffer Viewer，Android Kotlin/JNI；Flutter 规划已移除。仍有平台交互与真机缺口 |
 
 - 2026-11-25：文件传输接入 CLI（`--recv-dir` / `--send-file`），实机 3 MiB 校验通过；采集线程跨连接复用（重连/迁移不重建采集器）。
 - 2026-11-25：会话恢复 v0.1（协议 tag 22/23 + agent 常驻采集线程 + 客户端确认后收帧），e2e 重连续帧测试通过（design/027）。
@@ -238,12 +280,12 @@ cargo run --release -p dfy-cli -- view --addr 127.0.0.1:21116 --password-stdin -
 
 ## 路线图
 
-- **M0** 协议规范 v1 + Rust 骨架 + QUIC 端到端自测 ✅
-- **M1** Windows↔Windows MVP：采集 → H.264 → 串流 → 解码；键鼠注入；剪贴板；文件传输；查看器窗口 ✅（v0.1.0）
-- **M2** NAT 打洞 + relay + 配对 + 安全加固：relay/一键部署/打洞 CLI 已可用；路径质量切换与会话迁移 v0.2 进行中 🚧
-- **M3** Linux 被控/主控与 Android 双角色基础已落地；Wayland、macOS原生双角色和真机验收进行中 🚧
-- **M4** Linux隔离Xvfb虚拟显示已接线；Windows/macOS/Android独立虚拟屏、音频、多屏与性能打磨进行中 🚧
-- **M5** 公测发布、签名与公证、文档与协议 v1 定稿
+- **M0** 协议规范 v1 + Rust 骨架 + QUIC 端到端自测（历史基线）
+- **M1** Windows↔Windows MVP：采集 → H.264 → 串流 → 解码；键鼠注入；剪贴板；文件传输；查看器窗口（v0.1.0 历史记录）
+- **M2** v0.2.2 开发中：NAT 打洞 + relay + 配对 + 安全加固已接线；本轮聚焦简化连接、设备保存、后台 Host 与自启动，最终回归/安装验收仍待补
+- **M3** Linux 被控/主控与 Android 双角色基础已落地；Wayland、macOS TCC 后实屏/输入、Android 真机和独立多屏仍待验收
+- **M4** Linux 隔离 Xvfb 虚拟显示已接线；Windows/macOS/Android 独立虚拟屏、音频、多屏与性能打磨仍有缺口
+- **M5** 公测发布、签名与公证、文档与协议 v1 定稿（尚未完成）
 
 ## 图标
 

@@ -624,6 +624,42 @@ impl<'a> ViewerApp<'a> {
                 WARNING,
             );
         }
+        let scale = if overlay.scale_factor.is_finite() && overlay.scale_factor > 0.0 {
+            overlay.scale_factor
+        } else {
+            1.0
+        };
+        let footer_height = ((12.0 * scale) + 8.0).round().max(18.0) as u32;
+        if height > footer_height.saturating_mul(3) {
+            let footer = crate::frame::Rect {
+                x: 0,
+                y: height - footer_height,
+                width,
+                height: footer_height,
+            };
+            fill_rect(buffer, width, height, footer, PANEL);
+            fill_rect(
+                buffer,
+                width,
+                height,
+                crate::frame::Rect {
+                    x: 0,
+                    y: footer.y,
+                    width,
+                    height: 1,
+                },
+                BORDER,
+            );
+            draw_text_centered(
+                buffer,
+                width,
+                height,
+                footer,
+                "kanghelyu all rights reserved",
+                (10.0 * scale).round().max(1.0) as u32,
+                MUTED,
+            );
+        }
     }
 
     fn paint_stats(
@@ -1222,17 +1258,17 @@ impl ApplicationHandler<UiCommand> for ViewerApp<'_> {
     }
 }
 
-const PANEL: u32 = 0x0018_1D24;
-const HOVER: u32 = 0x002D_3742;
-const PRESSED: u32 = 0x003C_4854;
-const BORDER: u32 = 0x0044_5160;
-const TEXT: u32 = 0x00E8_EDF2;
-const MUTED: u32 = 0x00A9_B4C0;
-const ACCENT: u32 = 0x00FF_9D5C;
-const SUCCESS: u32 = 0x005F_E6A0;
+const PANEL: u32 = 0x000B_205F;
+const HOVER: u32 = 0x0019_3E85;
+const PRESSED: u32 = 0x0024_519E;
+const BORDER: u32 = 0x003B_5CAA;
+const TEXT: u32 = 0x00FA_F2DF;
+const MUTED: u32 = 0x00B4_C1DE;
+const ACCENT: u32 = 0x00FC_7300;
+const SUCCESS: u32 = 0x0079_F7B3;
 const WARNING: u32 = 0x00FF_C46B;
-const PAUSED_PANEL: u32 = 0x0035_2119;
-const DANGER_PANEL: u32 = 0x0037_2027;
+const PAUSED_PANEL: u32 = 0x004B_2B17;
+const DANGER_PANEL: u32 = 0x004B_2028;
 
 fn fill_rect(buffer: &mut [u32], width: u32, height: u32, rect: crate::frame::Rect, color: u32) {
     let x0 = rect.x.min(width);

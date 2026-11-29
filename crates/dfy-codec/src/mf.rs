@@ -1049,6 +1049,10 @@ impl VideoEncoder for MfEncoder {
             );
         }
         frames.extend(self.drain_outputs()?);
+        if self.frame_count == 0 && frames.is_empty() {
+            // Static desktops may never supply enough frames to fill the MFT lookahead.
+            frames.extend(self.flush()?);
+        }
         self.frame_count += 1;
         Ok(frames)
     }

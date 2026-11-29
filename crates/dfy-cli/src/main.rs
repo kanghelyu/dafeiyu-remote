@@ -17,6 +17,7 @@ mod credentials;
 mod demo;
 mod file_bridge;
 mod genkey;
+mod host_lifecycle;
 mod input_bridge;
 mod input_capture;
 mod p2p_bridge;
@@ -170,6 +171,22 @@ enum Command {
         #[command(subcommand)]
         action: relay_profiles_cmd::RelayProfileAction,
     },
+    /// 可选桌面 Host：加密配置、独立后台运行、当前用户登录自启动
+    Host {
+        /// Host TOML 配置路径
+        #[arg(
+            long,
+            global = true,
+            value_name = "PATH",
+            default_value = "dfy-host.toml"
+        )]
+        config: PathBuf,
+        /// 输出 JSON 状态（仅 status）
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: host_lifecycle::HostAction,
+    },
     /// 真实被控端：采集屏幕 + H.264 编码 → QUIC 推流（Ctrl+C 退出）
     Agent {
         /// 监听地址（IP）
@@ -246,8 +263,8 @@ enum Command {
         /// P2P 本端 UDP 端口（0 = 内核分配；固定端口便于人工交换候选）
         #[arg(long, default_value_t = 0)]
         p2p_port: u16,
-        /// 打洞窗口（毫秒）
-        #[arg(long, default_value_t = 3000)]
+        /// 打洞窗口（毫秒；默认覆盖跨境接入的多次重试）
+        #[arg(long, default_value_t = 8000)]
         punch_timeout_ms: u64,
         /// 视频编码格式：h264（Windows/macOS 默认，硬编优先）/ mjpeg（Linux 默认，跨平台兜底）
         #[arg(long, value_name = "CODEC")]
@@ -330,8 +347,8 @@ enum Command {
         /// P2P 本端 UDP 端口（0 = 内核分配）
         #[arg(long, default_value_t = 0)]
         p2p_port: u16,
-        /// 打洞窗口（毫秒）
-        #[arg(long, default_value_t = 3000)]
+        /// 打洞窗口（毫秒；默认覆盖跨境接入的多次重试）
+        #[arg(long, default_value_t = 8000)]
         punch_timeout_ms: u64,
         /// 视频编码格式：h264 / mjpeg（必须与 Agent 一致；默认 Windows/macOS=h264，其它=mjpeg）
         #[arg(long, value_name = "CODEC")]
@@ -453,10 +470,16 @@ async fn build_view_options(command: Command) -> Result<real::ViewOptions> {
         &relay_profiles_config,
     )
     .await?;
-    let p2p_options = build_p2p(p2p, stun, peer, p2p_port, punch_timeout_ms)?;
-    let addr: SocketAddr = addr
-        .parse()
-        .with_context(|| format!("无法解析 Agent 地址 {addr}（示例：127.0.0.1:21116）"))?;
+    let p2p_options = build_p2p(
+        p2p,
+        stun,
+        peer,
+        p2p_port,
+        punch_timeout_ms,
+        relay_options.is_some(),
+    )
+    .await?;
+    let addr = resolve_agent_addr(&addr).await?;
     let expect = match expect_fingerprint {
         Some(text) => Some(real::parse_fingerprint_arg(&text)?),
         None => None,
@@ -558,6 +581,36 @@ async fn run_command(command: Command) -> Result<()> {
             }
         },
         Command::RelayProfile { config, action } => relay_profiles_cmd::run(&config, action).await,
+        Command::Host {
+            config,
+            json,
+            action,
+        } => match action {
+            host_lifecycle::HostAction::Save { options } => host_lifecycle::save(&config, options),
+            host_lifecycle::HostAction::Run => Box::pin(host_lifecycle::run(&config)).await,
+            host_lifecycle::HostAction::Start => host_lifecycle::start(&config),
+            host_lifecycle::HostAction::Stop => host_lifecycle::stop(&config),
+            host_lifecycle::HostAction::Status => host_lifecycle::status(&config, json),
+            host_lifecycle::HostAction::Startup { action } => match action {
+                host_lifecycle::StartupAction::Enable => host_lifecycle::startup_enable(&config),
+                host_lifecycle::StartupAction::Disable => host_lifecycle::startup_disable(&config),
+                host_lifecycle::StartupAction::Status => {
+                    let enabled = host_lifecycle::startup_status()?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"startup_registered": enabled, "scope": "current-user-after-login"})
+                        );
+                    } else {
+                        println!(
+                            "登录自启动：{}（仅用户登录后；非登录前服务）",
+                            if enabled { "已注册" } else { "未注册" }
+                        );
+                    }
+                    Ok(())
+                }
+            },
+        },
         Command::Agent {
             host,
             port,
@@ -597,7 +650,15 @@ async fn run_command(command: Command) -> Result<()> {
                 &relay_profiles_config,
             )
             .await?;
-            let p2p_options = build_p2p(p2p, stun, peer, p2p_port, punch_timeout_ms)?;
+            let p2p_options = build_p2p(
+                p2p,
+                stun,
+                peer,
+                p2p_port,
+                punch_timeout_ms,
+                relay_options.is_some(),
+            )
+            .await?;
             let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
                 .with_context(|| format!("无法解析监听地址 {host}:{port}"))?;
@@ -742,13 +803,50 @@ async fn build_relay(
     Ok(Some(options))
 }
 
-/// 组装 P2P 打洞参数。`--tag/--key` 这类只在 relay 下有效的参数不在此处理。
-fn build_p2p(
+const DEFAULT_STUN_SERVERS: &[&str] = &[
+    "stun.l.google.com:19302",
+    "stun.cloudflare.com:3478",
+    "stun.miwifi.com:3478",
+];
+
+/// 组装 P2P 打洞参数。未显式指定 STUN 时解析内置公共服务器，避免用户在
+/// “局域网候选”和“填 STUN”之间试错；解析失败只降级候选范围，不阻止启动。
+/// 接受 `IP:端口` 或 `域名:端口`；域名优先解析到可用的 IPv6 地址（异地主用）。
+async fn resolve_agent_addr(text: &str) -> Result<SocketAddr> {
+    if let Ok(addr) = text.parse() {
+        return Ok(addr);
+    }
+    let (host, port) = text.rsplit_once(':').with_context(|| {
+        format!("无法解析 Agent 地址 {text}（示例：127.0.0.1:21116 或 home.example.com:24443）")
+    })?;
+    anyhow::ensure!(!host.is_empty(), "主机名不能为空");
+    let port: u16 = port.parse().with_context(|| format!("端口无效：{port}"))?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("无法解析主机名 {host}"))?
+        .collect();
+    addrs
+        .iter()
+        .copied()
+        .find(|addr| {
+            addr.is_ipv6()
+                && !addr.ip().is_loopback()
+                && !matches!(addr.ip(), IpAddr::V6(v6) if {
+                    let octets = v6.octets();
+                    octets[0] == 0xfe && octets[1] & 0xc0 == 0x80
+                })
+        })
+        .or_else(|| addrs.first().copied())
+        .with_context(|| format!("主机名 {host} 没有可用地址"))
+}
+
+async fn build_p2p(
     enabled: bool,
     stun: Option<String>,
     peer: Option<String>,
     local_port: u16,
     punch_timeout_ms: u64,
+    relay_configured: bool,
 ) -> Result<Option<real::P2POptions>> {
     if !enabled {
         if stun.is_some() || peer.is_some() {
@@ -758,7 +856,7 @@ fn build_p2p(
     }
     let stun_servers = match stun {
         Some(text) => crate::p2p_bridge::parse_stun_list(&text)?,
-        None => Vec::new(),
+        None => resolve_default_stun_servers().await,
     };
     let peers = match peer {
         Some(text) => crate::p2p_bridge::parse_candidates(&text)?,
@@ -769,7 +867,30 @@ fn build_p2p(
         peer: peers,
         local_port,
         punch_timeout: std::time::Duration::from_millis(punch_timeout_ms.max(200)),
+        allow_prompt: !relay_configured,
     }))
+}
+
+async fn resolve_default_stun_servers() -> Vec<SocketAddr> {
+    let mut servers = Vec::new();
+    for name in DEFAULT_STUN_SERVERS {
+        match tokio::net::lookup_host(*name).await {
+            Ok(mut addresses) => {
+                if let Some(address) = addresses.find(SocketAddr::is_ipv4) {
+                    if !servers.contains(&address) {
+                        servers.push(address);
+                    }
+                }
+            }
+            Err(error) => {
+                println!("[p2p] 内置 STUN {name} 解析失败：{error}");
+            }
+        }
+    }
+    if servers.is_empty() {
+        println!("[p2p] 内置 STUN 均不可解析，将只用局域网候选");
+    }
+    servers
 }
 
 async fn run_demo_agent(host: &str, port: u16, password: SessionPassword) -> Result<()> {
@@ -862,6 +983,79 @@ async fn run_demo_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_commands_parse_with_global_config_and_safe_defaults() {
+        let cli = Cli::try_parse_from([
+            "dfy",
+            "host",
+            "save",
+            "--password-stdin",
+            "--config",
+            "a host.toml",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "21116",
+        ])
+        .expect("parse host save");
+        let Command::Host {
+            config,
+            action: host_lifecycle::HostAction::Save { options },
+            ..
+        } = cli.command
+        else {
+            panic!("expected host save")
+        };
+        assert_eq!(config, PathBuf::from("a host.toml"));
+        assert!(options.password_stdin);
+        assert!(!options.allow_input);
+        assert!(!options.allow_clipboard);
+
+        let cli = Cli::try_parse_from(["dfy", "host", "run", "--config", "x.toml"])
+            .expect("parse host run");
+        assert!(matches!(
+            cli.command,
+            Command::Host {
+                action: host_lifecycle::HostAction::Run,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["dfy", "host", "status", "--json"])
+            .expect("parse host status json");
+        assert!(matches!(
+            cli.command,
+            Command::Host {
+                json: true,
+                action: host_lifecycle::HostAction::Status,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["dfy", "host", "startup", "enable"])
+            .expect("parse startup enable");
+        assert!(matches!(
+            cli.command,
+            Command::Host {
+                action: host_lifecycle::HostAction::Startup {
+                    action: host_lifecycle::StartupAction::Enable
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn host_save_rejects_password_on_command_line_and_invalid_port() {
+        let error = Cli::try_parse_from(["dfy", "host", "save", "--password", "secret"])
+            .expect_err("no password argument allowed");
+        assert!(error.to_string().contains("--password"));
+        assert!(Cli::try_parse_from(["dfy", "host", "save", "--port", "65536"]).is_err());
+        assert!(
+            Cli::try_parse_from(["dfy", "host", "save", "--password-stdin", "--relay"]).is_err()
+        );
+    }
 
     #[test]
     fn agent_defaults_are_local_and_capabilities_are_opt_in() {

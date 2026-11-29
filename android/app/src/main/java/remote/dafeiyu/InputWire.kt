@@ -63,7 +63,7 @@ internal data class InputWire(
                 .coerceIn(0, extent - 1L).toInt()
         }
 
-        fun carriesPointerPosition(kind: Int): Boolean = kind == 2 || kind == 3 || kind == 5
+        fun carriesPointerPosition(kind: Int): Boolean = kind == 3 || kind == 5
     }
 
     private class Reader(private val data: ByteArray) {

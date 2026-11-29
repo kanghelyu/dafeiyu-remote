@@ -25,9 +25,12 @@
 !notes/ci-sbom-ui-release-20261127.md
 !notes/linux-rpm-systemd-accept-20261127.md
 !notes/nonblocking-migration-probe-20261127.md
+!notes/network-brand-20261129.md
 !notes/windows-installer-upgrade-20261127.md
 !notes/macos-native-20261128.md
 !notes/ui-all-platforms-20261128.md
+!notes/login-vdisplay-coexistence-20261128.md
+!notes/connection-background-lifecycle-20261129.md
 !notes/android-signing-release-20261128.md
 # 设备私钥（genkey 产物），绝不入库
 device.key

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name" translatable="false">大肥鱼远程</string>
+    <string name="footer_copyright" translatable="false">kanghelyu all rights reserved</string>
     <string name="default_port" translatable="false">24443</string>
     <string name="accessibility_description">仅在用户明确开启后，把已认证会话中的点击、移动和有限导航手势注入本机。不读取屏幕内容，不提供全局键盘、剪贴板或文件访问。</string>
     <string name="notification_channel">远程会话</string>
@@ -37,10 +38,23 @@
     <string name="host_privacy_title">由你决定何时分享</string>
     <string name="host_privacy_body">仅在明确授权录屏后采集画面。会话口令不会保存，停止后本次会话立即结束。</string>
     <string name="host_session_title">会话设置</string>
-    <string name="host_password_label">会话口令（不少于 6 位）</string>
-    <string name="host_password_hint">输入与查看端一致的口令</string>
-    <string name="host_password_error">口令至少 6 位（6–1024 字节）且不能全为空白</string>
-    <string name="host_port_label">监听端口</string>
+    <string name="host_password_label">会话口令（至少 6 位，可修改）</string>
+    <string name="host_password_hint">至少 6 个字符，可使用字母、数字或 Unicode 字符</string>
+    <string name="host_password_error">口令至少 6 个字符（UTF-8 不超过 1024 字节）且不能全为空白</string>
+    <string name="host_copy_code">复制连接码</string>
+    <string name="host_code_copied">已复制连接码（主机地址 + 会话口令）</string>
+    <string name="host_password_code_error">连接码中的会话口令不能包含空白字符</string>
+    <string name="host_clipboard_unavailable">系统剪贴板不可用</string>
+    <string name="host_reachable_address">可连接地址：%1$s</string>
+    <string name="host_no_reachable_address">暂未发现可连接的主机地址</string>
+    <string name="host_boot_toggle">开机后提醒继续分享</string>
+    <string name="host_boot_body">可选。重启后仅发送提醒；每次分享都必须在被控端重新授予录屏权限，不会自动开始分享。</string>
+    <string name="host_boot_permission_required">开启开机提醒需要允许通知；你可稍后在系统设置中开启</string>
+    <string name="host_boot_notification_title">大肥鱼远程 · 继续分享提醒</string>
+    <string name="host_boot_notification_body">点按打开被控端。每次分享都需重新授予录屏权限，不会自动开始。</string>
+    <string name="host_boot_notification_channel">分享提醒</string>
+    <string name="host_boot_open_message">如需继续分享，请重新授予本次录屏权限</string>
+    <string name="host_port_label">端口</string>
     <string name="host_port_error">端口必须在 1–65535 之间</string>
     <string name="host_quality_title">画面质量</string>
     <string name="host_quality_subtitle">设置编码上限，保持画面比例且不会放大。</string>
@@ -61,6 +75,11 @@
     <string name="host_fingerprint_running">会话指纹：%1$s\n监听地址：%2$s</string>
     <string name="host_start_permission_lost">授权返回时启动状态已丢失，请重新开始</string>
     <string name="host_projection_denied">未授予录屏授权</string>
+    <string name="host_encoder_still_stopping">旧编码器仍在停止，请稍后重新开始</string>
+    <string name="host_notification_channel">被控端分享服务</string>
+    <string name="host_notification_preparing">正在准备录屏</string>
+    <string name="host_notification_waiting">正在等待查看端连接</string>
+    <string name="host_notification_sharing">正在安全传输画面</string>
 
     <!-- Controlling device -->
     <string name="viewer_title">远程画面</string>
@@ -71,17 +90,38 @@
     <string name="viewer_port_label">端口</string>
     <string name="viewer_password_label">会话口令</string>
     <string name="viewer_password_hint">输入被控端设置的会话口令</string>
-    <string name="viewer_fingerprint_label">TLS 指纹（SPKI SHA-256）</string>
-    <string name="viewer_fingerprint_hint">64 位十六进制指纹，可包含冒号</string>
-    <string name="viewer_connection_error">请输入有效的主机地址和端口</string>
+    <string name="viewer_fingerprint_label">证书指纹（可选）</string>
+    <string name="viewer_fingerprint_hint">选填；留空不验证服务器身份</string>
+    <string name="viewer_host_error">请输入有效的主机地址</string>
+    <string name="viewer_port_error">端口必须在 1–65535 之间</string>
     <string name="viewer_fingerprint_error">请输入被控端的 64 位十六进制 SPKI 指纹</string>
-    <string name="viewer_password_error">口令至少 6 位（6–1024 字节）且不能全为空白</string>
+    <string name="viewer_password_error">口令至少 6 个字符（UTF-8 不超过 1024 字节）且不能全为空白</string>
+    <string name="viewer_device_name_optional">设备名称（可选）</string>
+    <string name="viewer_device_name_hint">例如：客厅电脑</string>
+    <string name="viewer_save_password">保存口令，下次一键连接</string>
+    <string name="viewer_save_hint">口令使用 AndroidKeyStore AES-GCM 加密保存；元数据不参与备份。</string>
+    <string name="viewer_paste_code">粘贴连接码</string>
+    <string name="viewer_paste_empty">剪贴板中没有可用的连接码</string>
+    <string name="viewer_paste_invalid">连接码格式应为“主机地址:端口 会话口令”，IPv6 地址需加方括号</string>
+    <string name="viewer_paste_filled">已填入连接信息，点按“连接”后才会开始</string>
+    <string name="viewer_saved_title">已保存的设备</string>
+    <string name="viewer_saved_body">收藏设备优先显示，其余按最近连接排序。点按连接即可使用已加密保存的口令。</string>
+    <string name="viewer_saved_empty">还没有保存的设备</string>
+    <string name="viewer_saved_error">暂时无法读取或保存设备信息</string>
+    <string name="viewer_saved_secret_unavailable">无法解密已保存的口令，请重新输入连接</string>
+    <string name="viewer_reconnect">一键连接</string>
+    <string name="viewer_favorite">收藏</string>
+    <string name="viewer_unfavorite">取消收藏</string>
+    <string name="viewer_rename">重命名</string>
+    <string name="viewer_delete">删除</string>
+    <string name="viewer_delete_confirm">删除“%1$s”及其已加密保存的口令？</string>
     <string name="viewer_connect_failed">无法建立连接</string>
     <string name="viewer_control_title">控制与导航</string>
     <string name="viewer_local_control">允许本机指针和键盘输入</string>
     <string name="viewer_back">返回</string>
     <string name="viewer_home">主页</string>
-    <string name="viewer_pin">安全指纹：%1$s</string>
+    <string name="viewer_pin">证书指纹（可选）：%1$s</string>
+    <string name="viewer_pin_optional">证书指纹（可选）：未固定（不验证服务器身份）</string>
     <string name="viewer_permissions">画面 %1$s · 控制 %2$s · 导航 %3$s</string>
     <string name="viewer_control_hint">勾选后才可发送触控、滚轮、实体键盘和导航按键。</string>
     <string name="viewer_quality_title">画面质量</string>
@@ -99,11 +139,11 @@
     <string name="viewer_empty_title">尚未连接</string>
     <string name="viewer_empty_body">填写下方连接信息，安全画面会显示在这里</string>
     <string name="viewer_connecting_title">正在建立安全连接</string>
-    <string name="viewer_connecting_body">正在验证口令与 TLS 指纹，请稍候</string>
+    <string name="viewer_connecting_body">正在验证口令并建立加密连接，请稍候</string>
     <string name="viewer_waiting_title">等待首帧画面</string>
     <string name="viewer_waiting_body">连接已建立，正在接收被控端画面</string>
     <string name="viewer_error_title">连接失败</string>
-    <string name="viewer_error_body">请检查主机地址、口令、指纹和网络后重试</string>
+    <string name="viewer_error_body">请检查主机地址、口令和网络后重试</string>
     <string name="viewer_disconnected_title">连接已断开</string>
     <string name="viewer_disconnected_body">确认被控端仍在运行，然后重新连接</string>
     <string name="viewer_recovering">%1$s；正在重建视频画面（%2$d/%3$d）</string>

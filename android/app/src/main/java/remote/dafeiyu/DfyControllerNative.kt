@@ -31,8 +31,10 @@ object DfyControllerNative {
 
     fun connect(host: String, port: Int, password: String, fingerprint: String) {
         resetFeedback()
-        val pin = ViewerHelpers.normalizeFingerprint(fingerprint)
-            ?: throw IllegalArgumentException("Fingerprint must contain exactly 64 hexadecimal characters")
+        val pin = fingerprint.trim().takeIf { it.isNotEmpty() }?.let {
+            ViewerHelpers.normalizeFingerprint(it)
+                ?: throw IllegalArgumentException("Fingerprint must contain exactly 64 hexadecimal characters")
+        }.orEmpty()
         val bytes = password.toByteArray(Charsets.UTF_8)
         try {
             connect(host.trim(), port, bytes, pin)

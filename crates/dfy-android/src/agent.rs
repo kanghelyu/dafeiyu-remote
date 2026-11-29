@@ -16,7 +16,9 @@ use dfy_session::{
     serve_agent, AgentConfig, AgentRunStats, CaptureLoop, CtrlHandler, EncodeResolution,
     FrameInput, RuntimeSettings,
 };
-use dfy_transport::{bind_agent_with_identity, CtrlChannel, ServerAuth, TlsIdentity};
+use dfy_transport::{
+    bind_agent_ipv6_on_port, bind_agent_with_identity, CtrlChannel, ServerAuth, TlsIdentity,
+};
 use quinn::{Connecting, Connection, Endpoint};
 use tokio::time::{timeout, MissedTickBehavior};
 use zeroize::Zeroizing;
@@ -36,10 +38,7 @@ pub struct AgentSettings {
 
 impl AgentSettings {
     pub fn new(password: String, allow_input: bool) -> Result<Self> {
-        anyhow::ensure!(
-            (6..=1024).contains(&password.len()) && !password.trim().is_empty(),
-            "会话口令至少 6 位（6–1024 字节），且不能全为空白"
-        );
+        dfy_transport::validate_session_password(&password)?;
         Ok(Self {
             password: Zeroizing::new(password),
             allow_input,
@@ -188,6 +187,7 @@ fn valid_input_event(event: &InputEvent) -> bool {
 
 pub struct AgentHost {
     pub endpoint: Arc<Endpoint>,
+    pub ipv6_endpoint: Option<Arc<Endpoint>>,
     pub identity: TlsIdentity,
     pub frames: FrameInput,
     pub settings: AgentSettings,
@@ -240,6 +240,17 @@ impl AgentHost {
     ) -> Result<(Self, CaptureLoop)> {
         initial_runtime.validate()?;
         let (endpoint, identity) = bind_agent_with_identity(addr, identity)?;
+        let ipv6_endpoint = if addr.is_ipv4() && addr.ip().is_unspecified() {
+            let port = endpoint
+                .local_addr()
+                .context("读取 Android 监听端口失败")?
+                .port();
+            bind_agent_ipv6_on_port(port, identity.clone())
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
         let apply_callbacks = Arc::clone(&callbacks);
         let activity_callbacks = Arc::clone(&callbacks);
         let (capture, frames) = CaptureLoop::external_with_runtime_and_source(
@@ -253,6 +264,7 @@ impl AgentHost {
         });
         let host = Self {
             endpoint: Arc::new(endpoint),
+            ipv6_endpoint,
             identity,
             frames,
             settings,
@@ -316,6 +328,44 @@ impl AgentHost {
                         }
                     });
                 }
+                incoming = async {
+                    match self.ipv6_endpoint.as_ref() {
+                        Some(endpoint) => endpoint.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(incoming) = incoming else { break };
+                    if !accepting.load(Ordering::Acquire) {
+                        incoming.refuse();
+                        continue;
+                    }
+                    let Ok(permit) = admission.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let connecting = match incoming.accept() {
+                        Ok(connecting) => connecting,
+                        Err(error) => {
+                            tracing::debug!(%error, "Android agent IPv6: accept failed");
+                            continue;
+                        }
+                    };
+                    let settings = Arc::clone(&settings);
+                    let callbacks = Arc::clone(&callbacks);
+                    let stats = Arc::clone(&stats);
+                    let pending_tx = pending_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        match authenticate(connecting, settings, callbacks, stats).await {
+                            Ok(session) => {
+                                if let Err(error) = pending_tx.send(session).await {
+                                    error.0.0.close(0u32.into(), b"stopped");
+                                }
+                            }
+                            Err(error) => tracing::debug!(%error, "Android agent IPv6: handshake rejected"),
+                        }
+                    });
+                }
                 session = pending_rx.recv() => {
                     let Some((conn, welcome, chan, allow_input)) = session else { break };
                     self.callbacks.on_state("connected", &welcome.agent_name);
@@ -354,6 +404,9 @@ impl AgentHost {
         }
         accepting.store(false, Ordering::Release);
         self.endpoint.close(0u32.into(), b"stopped");
+        if let Some(endpoint) = &self.ipv6_endpoint {
+            endpoint.close(0u32.into(), b"stopped");
+        }
         capture.stop();
         self.callbacks.on_state("listening", "stopped");
         Ok(())
@@ -411,6 +464,8 @@ mod tests {
     #[test]
     fn password_policy_matches_cli() {
         assert!(AgentSettings::new("12345".into(), false).is_err());
+        assert!(AgentSettings::new("😀😀😀".into(), false).is_err());
+        assert!(AgentSettings::new("éééééé".into(), false).is_ok());
         assert!(AgentSettings::new("      ".into(), false).is_err());
         assert!(AgentSettings::new("123456".into(), false).is_ok());
         assert!(AgentSettings::new("0123456789abcdef".into(), false).is_ok());

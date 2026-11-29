@@ -28,7 +28,7 @@ use dfy_proto::consts::{
 use dfy_proto::envelope;
 use dfy_proto::msg::InputEvent as ProtoInputEvent;
 use dfy_relay::Role;
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use dfy_session::Capturer;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use dfy_session::{
@@ -99,7 +99,10 @@ impl Capturer for RecoveringVirtualCapturer {
         match self.capturer.capture(timeout_ms) {
             Err(err) => {
                 warn!(error = %err, "虚拟显示采集失败，正在恢复并重连");
-                self.endpoint = self.displays.capture_endpoint()?;
+                self.endpoint = self
+                    .displays
+                    .capture_endpoint()?
+                    .context("虚拟显示采集端点缺失")?;
                 *self
                     .live_endpoint
                     .lock()
@@ -325,7 +328,7 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
         };
         let capture_endpoint = if let Some(displays) = &virtual_displays {
             let displays = Arc::clone(displays);
-            Some(tokio::task::spawn_blocking(move || displays.capture_endpoint()).await??)
+            tokio::task::spawn_blocking(move || displays.capture_endpoint()).await??
         } else {
             None
         };
@@ -385,12 +388,12 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
         };
         let monitor = monitors
             .iter()
-            .find(|m| m.id == opts.monitor)
+            .find(|m| m.id == monitor_index)
             .or_else(|| monitors.first())
             .with_context(|| {
                 format!(
                     "找不到显示器索引 {}（共 {} 个）",
-                    opts.monitor,
+                    monitor_index,
                     monitors.len()
                 )
             })?
@@ -442,21 +445,69 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                 .context("--auto-path 需要 --relay 或 --relay-profile 作为备用路径")?;
             anyhow::ensure!(!opts.p2p.is_some(), "--auto-path 暂不支持同时指定 --p2p");
             let identity = TlsIdentity::generate("dfy-agent").context("生成 Agent TLS 身份失败")?;
-            let (direct, _) = bind_agent_with_identity(opts.addr, identity.clone())
-                .with_context(|| format!("在 {} 上监听直连端点失败", opts.addr))?;
-            let socket = relay.bind(Role::Agent).await.context("连接中继失败")?;
-            println!(
-                "[agent] 已与中继 {} 配对（tag {}）",
-                relay.addr,
-                crate::relay_bridge::tag_hex(&relay.tag)
-            );
-            let copy = socket.try_clone_socket().context("复制中继 socket 失败")?;
-            let relay_ep = agent_endpoint_on_socket(copy, identity.clone())
-                .context("用中继 socket 创建 Agent QUIC 端点失败")?;
-            relay_socket = Some(socket);
-            relay_endpoint = Some(relay_ep);
-            println!("[agent] 双路径已就绪：直连 + 中继，等待可恢复会话迁移");
-            (direct, identity)
+            match bind_agent_with_identity(opts.addr, identity.clone()) {
+                Ok((direct, _)) => {
+                    let socket = relay.bind(Role::Agent).await.context("连接中继失败")?;
+                    println!(
+                        "[agent] 已与中继 {} 配对（tag {}）",
+                        relay.addr,
+                        crate::relay_bridge::tag_hex(&relay.tag)
+                    );
+                    let copy = socket.try_clone_socket().context("复制中继 socket 失败")?;
+                    let relay_ep = agent_endpoint_on_socket(copy, identity.clone())
+                        .context("用中继 socket 创建 Agent QUIC 端点失败")?;
+                    relay_socket = Some(socket);
+                    relay_endpoint = Some(relay_ep);
+                    println!("[agent] 双路径已就绪：直连 + 中继，等待可恢复会话迁移");
+                    (direct, identity)
+                }
+                Err(error) => {
+                    println!(
+                        "[agent] 直连端口 {} 不可用，仅使用中继：{error:#}",
+                        opts.addr
+                    );
+                    let socket = relay.bind(Role::Agent).await.context("连接中继失败")?;
+                    println!(
+                        "[agent] 已与中继 {} 配对（tag {}）",
+                        relay.addr,
+                        crate::relay_bridge::tag_hex(&relay.tag)
+                    );
+                    let copy = socket.try_clone_socket().context("复制中继 socket 失败")?;
+                    let endpoint = agent_endpoint_on_socket(copy, identity.clone())
+                        .context("用中继 socket 创建 Agent QUIC 端点失败")?;
+                    relay_socket = Some(socket);
+                    (endpoint, identity)
+                }
+            }
+        } else if let (Some(relay), Some(p2p)) = (opts.relay.as_ref(), opts.p2p.as_ref()) {
+            let identity = TlsIdentity::generate("dfy-agent").context("生成 Agent TLS 身份失败")?;
+            let endpoint = match crate::p2p_bridge::prepare("agent", p2p).await {
+                Ok(handoff) => {
+                    println!(
+                        "[agent] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
+                        handoff.local_port,
+                        handoff.candidates.len(),
+                        handoff.nat_hint
+                    );
+                    agent_endpoint_on_socket(handoff.socket, identity.clone())
+                        .context("用打洞 socket 创建 Agent QUIC 端点失败")?
+                }
+                Err(error) => {
+                    println!("[agent] 直连穿透不可用，自动回退中继：{error:#}");
+                    let socket = relay.bind(Role::Agent).await.context("连接中继失败")?;
+                    println!(
+                        "[agent] 已与中继 {} 配对（tag {}）",
+                        relay.addr,
+                        crate::relay_bridge::tag_hex(&relay.tag)
+                    );
+                    let copy = socket.try_clone_socket().context("复制中继 socket 失败")?;
+                    let endpoint = agent_endpoint_on_socket(copy, identity.clone())
+                        .context("用中继 socket 创建 Agent QUIC 端点失败")?;
+                    relay_socket = Some(socket);
+                    endpoint
+                }
+            };
+            (endpoint, identity)
         } else if let Some(relay) = opts.relay.as_ref() {
             let socket = relay.bind(Role::Agent).await.context("连接中继失败")?;
             println!(
@@ -490,6 +541,28 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                 .with_context(|| format!("在 {} 上监听失败（UDP 端口被占用？）", opts.addr))?
         };
         let local = endpoint.local_addr().context("读取监听地址失败")?;
+        let ipv6_endpoint = if !opts.auto_path
+            && opts.relay.is_none()
+            && opts.p2p.is_none()
+            && opts.addr.is_ipv4()
+            && opts.addr.ip().is_unspecified()
+        {
+            match dfy_transport::bind_agent_ipv6_on_port(local.port(), identity.clone()) {
+                Ok(endpoint) => {
+                    println!(
+                        "[agent] 同时监听 IPv6 [::]:{}（公网 IPv6 可达）",
+                        local.port()
+                    );
+                    Some(endpoint)
+                }
+                Err(error) => {
+                    println!("[agent] IPv6 监听不可用，继续仅 IPv4：{error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         println!("[agent] 监听 {local}（UDP/QUIC，ALPN = dfyp/1）");
         println!("[agent] 证书 SPKI-SHA256 = {}", identity.fingerprint_hex());
         println!("[agent] 短指纹 = {}", identity.fingerprint_short());
@@ -529,11 +602,41 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                 )
             }
         } else {
-            AgentHandler::new(
-                opts.allow_input,
-                opts.allow_clipboard,
-                opts.recv_dir.clone(),
-            )
+            #[cfg(windows)]
+            {
+                let bounds =
+                    dfy_input::MonitorRect::new(monitor.x, monitor.y, monitor.w, monitor.h)?;
+                AgentHandler::new_on_monitor(
+                    opts.allow_input,
+                    opts.allow_clipboard,
+                    opts.recv_dir.clone(),
+                    bounds,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let bounds = dfy_input::MonitorRect::from_physical(
+                    monitor.x,
+                    monitor.y,
+                    monitor.w,
+                    monitor.h,
+                    monitor.dpi,
+                )?;
+                AgentHandler::new_on_monitor(
+                    opts.allow_input,
+                    opts.allow_clipboard,
+                    opts.recv_dir.clone(),
+                    bounds,
+                )
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                AgentHandler::new(
+                    opts.allow_input,
+                    opts.allow_clipboard,
+                    opts.recv_dir.clone(),
+                )
+            }
         };
         let mut auth = ServerAuth::new(opts.password.expose(), "dfy-agent");
         let mut stats_tick = tokio::time::interval(Duration::from_secs(5));
@@ -556,7 +659,11 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
             }
             if let Some(displays) = &virtual_displays {
                 let displays = Arc::clone(displays);
-                tokio::task::spawn_blocking(move || displays.refresh()).await??;
+                match tokio::task::spawn_blocking(move || displays.refresh()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => warn!(error = %err, "连接前虚拟显示健康检查失败，继续等待恢复"),
+                    Err(err) => warn!(error = %err, "连接前虚拟显示健康检查任务失败"),
+                }
             }
             let incoming = tokio::select! {
                 incoming = endpoint.accept() => match incoming {
@@ -565,6 +672,15 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                 },
                 incoming = async {
                     match relay_endpoint.as_ref() {
+                        Some(endpoint) => endpoint.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => match incoming {
+                    Some(incoming) => incoming,
+                    None => break,
+                },
+                incoming = async {
+                    match ipv6_endpoint.as_ref() {
                         Some(endpoint) => endpoint.accept().await,
                         None => std::future::pending().await,
                     }
@@ -621,7 +737,10 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                 let enc_cfg_for_loop = enc_cfg.clone();
                 #[cfg(target_os = "linux")]
                 let live_endpoint_for_capture = live_capture_endpoint.clone();
+                #[cfg(target_os = "linux")]
                 let displays_for_capture = virtual_displays.clone();
+                #[cfg(not(target_os = "linux"))]
+                let monitor_for_capture = monitor.clone();
                 let initial = RuntimeSettings {
                     fps: opts.fps,
                     bitrate_kbps: opts.bitrate_kbps,
@@ -662,26 +781,38 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                         };
                         #[cfg(not(target_os = "linux"))]
                         let capturer = {
-                            let _ = &displays_for_capture;
-                            let capturer = PlatformCapturer::new(monitor_index)?;
                             #[cfg(windows)]
-                            println!(
-                                "[agent] Windows 采集后端：{}，显示器 {} {}x{}",
-                                capturer.backend_name(),
-                                capturer.monitor().name,
-                                capturer.monitor().w,
-                                capturer.monitor().h
-                            );
-                            #[cfg(target_os = "macos")]
-                            println!(
-                                "[agent] macOS 采集后端：ScreenCaptureKit，显示器 {} {}x{}",
-                                capturer.monitor().name,
-                                capturer.monitor().w,
-                                capturer.monitor().h
-                            );
-                            capturer
+                            {
+                                PlatformCapturer::new_for_monitor(&monitor_for_capture)?
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = &monitor_for_capture;
+                                PlatformCapturer::new(monitor_index)?
+                            }
                         };
-                        let encoder = MftEncoderAdapter::new(&enc_cfg_for_loop)?;
+                        let mut capture_encoder_cfg = enc_cfg_for_loop.clone();
+                        if let Some((width, height)) = capturer.dimensions() {
+                            capture_encoder_cfg.width = width & !1;
+                            capture_encoder_cfg.height = height & !1;
+                            capture_encoder_cfg.validate()?;
+                        }
+                        #[cfg(windows)]
+                        println!(
+                            "[agent] Windows 采集后端：{}，显示器 {} {}x{}",
+                            capturer.backend_name(),
+                            capturer.monitor().name,
+                            capture_encoder_cfg.width,
+                            capture_encoder_cfg.height
+                        );
+                        #[cfg(target_os = "macos")]
+                        println!(
+                            "[agent] macOS 采集后端：ScreenCaptureKit，显示器 {} {}x{}",
+                            capturer.monitor().name,
+                            capture_encoder_cfg.width,
+                            capture_encoder_cfg.height
+                        );
+                        let encoder = MftEncoderAdapter::new(&capture_encoder_cfg)?;
                         Ok((capturer, encoder))
                     },
                     move |settings| {
@@ -1086,7 +1217,7 @@ pub async fn run_view_with_ui(
     precreated_ui: Option<dfy_ui::ViewerHandle>,
 ) -> Result<ViewStats> {
     let tls = client_tls(opts.expect_fingerprint).context("构造客户端 TLS 失败")?;
-    let initial_path = if opts.auto_path {
+    let mut initial_path = if opts.auto_path {
         opts.auto_initial_path.unwrap_or(PathKind::Direct)
     } else if opts.relay.is_some() {
         PathKind::Relay
@@ -1101,7 +1232,15 @@ pub async fn run_view_with_ui(
         anyhow::ensure!(!opts.p2p.is_some(), "--auto-path 暂不支持同时指定 --p2p");
     }
     let (mut endpoint, mut conn, mut relay_socket) = if opts.auto_path {
-        let pair = open_view_path(&opts, tls.clone(), initial_path).await?;
+        let pair = match open_view_path(&opts, tls.clone(), initial_path).await {
+            Ok(pair) => pair,
+            Err(error) if initial_path == PathKind::Direct && opts.relay.is_some() => {
+                println!("[view] 直连不可用，自动改用中继：{error:#}");
+                initial_path = PathKind::Relay;
+                open_view_path(&opts, tls.clone(), PathKind::Relay).await?
+            }
+            Err(error) => return Err(error),
+        };
         if initial_path == PathKind::Relay {
             if let Some(relay) = opts.relay.as_ref() {
                 println!(
@@ -1112,6 +1251,33 @@ pub async fn run_view_with_ui(
             }
         }
         pair
+    } else if let (Some(relay), Some(p2p)) = (opts.relay.as_ref(), opts.p2p.as_ref()) {
+        match crate::p2p_bridge::prepare("view", p2p).await {
+            Ok(handoff) => {
+                println!(
+                    "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
+                    handoff.local_port,
+                    handoff.candidates.len(),
+                    handoff.nat_hint
+                );
+                initial_path = PathKind::Direct;
+                let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
+                    .await
+                    .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
+                (pair.0, pair.1, None)
+            }
+            Err(error) => {
+                println!("[view] 直连穿透不可用，自动回退中继：{error:#}");
+                initial_path = PathKind::Relay;
+                let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
+                println!(
+                    "[view] 已与中继 {} 配对（tag {}）",
+                    relay.addr,
+                    crate::relay_bridge::tag_hex(&relay.tag)
+                );
+                pair
+            }
+        }
     } else if let Some(relay) = opts.relay.as_ref() {
         let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
         println!(

@@ -35,8 +35,8 @@ class InputWireTest {
         assertEquals(1079, InputWire.normalize(Int.MAX_VALUE, 1080))
     }
 
-    @Test fun onlyPointerEventsUpdateTheLastPointerPosition() {
-        assertTrue(InputWire.carriesPointerPosition(2))
+    @Test fun onlyMoveAndTouchEventsUpdateTheLastPointerPosition() {
+        assertFalse(InputWire.carriesPointerPosition(2))
         assertTrue(InputWire.carriesPointerPosition(3))
         assertTrue(InputWire.carriesPointerPosition(5))
         assertFalse(InputWire.carriesPointerPosition(1))

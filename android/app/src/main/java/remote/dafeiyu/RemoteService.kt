@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.WindowManager
 import java.util.concurrent.CountDownLatch
@@ -28,6 +29,9 @@ class RemoteService : Service() {
     private var projectionToken: Any? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var projectionEncoder: ProjectionEncoder? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val passwordLock = Any()
+    private var sessionPassword: CharArray? = null
     @Volatile private var hostEpoch = 0L
     @Volatile private var sourceWidth = 0
     @Volatile private var sourceHeight = 0
@@ -60,15 +64,15 @@ class RemoteService : Service() {
         }
         startForeground(
             NOTIFICATION_ID,
-            buildNotification("正在准备录屏"),
+            buildNotification(getString(R.string.host_notification_preparing)),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         )
         if (intent?.action != ACTION_START || running) return START_NOT_STICKY
         captureActivity.reset()
         encoderActive = false
         if (projectionEncoder?.isEncoderAlive() == true) {
-            reportLocal("error", "旧编码器仍在停止，请稍后重新开始")
-            updateNotification("旧编码器仍在停止")
+            reportLocal("error", getString(R.string.host_encoder_still_stopping))
+            updateNotification(getString(R.string.host_encoder_still_stopping))
             stopSelf()
             return START_NOT_STICKY
         }
@@ -119,19 +123,24 @@ class RemoteService : Service() {
                     }
                 },
             )
-            val endpoint = DfyNative.start(
-                "0.0.0.0",
-                intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT),
-                password.toByteArray(Charsets.UTF_8),
-                DfyNative.loadOrCreateHostIdentity(applicationContext),
-                allowInput,
-                initialSettings.width,
-                initialSettings.height,
-                initialSettings.fps,
-                initialSettings.bitrateKbps,
-                sourceWidth,
-                sourceHeight
-            )
+            val passwordBytes = password.toByteArray(Charsets.UTF_8)
+            val endpoint = try {
+                DfyNative.start(
+                    "0.0.0.0",
+                    intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT),
+                    passwordBytes,
+                    DfyNative.loadOrCreateHostIdentity(applicationContext),
+                    allowInput,
+                    initialSettings.width,
+                    initialSettings.height,
+                    initialSettings.fps,
+                    initialSettings.bitrateKbps,
+                    sourceWidth,
+                    sourceHeight
+                )
+            } finally {
+                passwordBytes.fill(0)
+            }
             val endpointLines = endpoint.lines()
             hostEpoch = DfyNative.hostEpoch()
             check(hostEpoch > 0L) { "Android 主机代际无效" }
@@ -158,16 +167,41 @@ class RemoteService : Service() {
             requireNotNull(projectionEncoder).prepareCapture()
             currentFingerprint = endpointLines.first().orEmpty()
             currentLocalAddress = endpointLines.drop(1).firstOrNull().orEmpty()
+            currentPort = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
+            synchronized(passwordLock) {
+                sessionPassword?.fill('\u0000')
+                sessionPassword = password.toCharArray()
+            }
             running = true
+            acquireWakeLock()
             reconcileCaptureActivity(hostEpoch)
             if (!encoderActive) reportLocal("idle", "等待查看端连接")
-            updateNotification("正在等待安全连接")
+            updateNotification(getString(R.string.host_notification_waiting))
         } catch (error: Exception) {
             Log.e("DfyProjection", "start failed", error)
             running = false
             fail(error.message ?: "无法启动录屏编码器")
         }
         return START_NOT_STICKY
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val lock = getSystemService(PowerManager::class.java).newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "DfyRemote:hosting",
+        ).apply { setReferenceCounted(false) }
+        wakeLock = lock
+        lock.acquire()
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+    }
+
+    fun currentPassword(): String? = synchronized(passwordLock) {
+        sessionPassword?.let { String(it) }
     }
 
     private fun sourceDimensions(): Pair<Int, Int> {
@@ -224,13 +258,13 @@ class RemoteService : Service() {
                 if (!encoderActive) {
                     val capture = startEncoder(confirmedSettings)
                     reportLocal("capturing", capture)
-                    updateNotification("正在安全传输")
+                    updateNotification(getString(R.string.host_notification_sharing))
                 }
             } else if (encoderActive) {
                 suspendEncoder()
                 Log.i("DfyProjection", "encoder_suspended epoch=$epoch")
                 reportLocal("idle", "等待查看端连接")
-                updateNotification("正在等待安全连接")
+                updateNotification(getString(R.string.host_notification_waiting))
             }
         }
     }
@@ -345,6 +379,11 @@ class RemoteService : Service() {
         val stoppedEpoch = hostEpoch
         running = false
         encoderActive = false
+        releaseWakeLock()
+        synchronized(passwordLock) {
+            sessionPassword?.fill('\u0000')
+            sessionPassword = null
+        }
         captureActivity.reset()
         hostEpoch = 0
         val ownsHost = instance === this
@@ -378,7 +417,7 @@ class RemoteService : Service() {
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "远程被控服务", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL_ID, getString(R.string.host_notification_channel), NotificationManager.IMPORTANCE_LOW)
             )
         }
         val stop = PendingIntent.getService(
@@ -395,10 +434,10 @@ class RemoteService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setContentTitle("大肥鱼远程被控端")
+            .setContentTitle(getString(R.string.notification_title))
             .setContentText(text)
             .setContentIntent(content)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", stop)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.notification_stop), stop)
             .setOngoing(true)
             .build()
     }
@@ -449,6 +488,8 @@ class RemoteService : Service() {
         @Volatile var currentFingerprint: String = ""
             private set
         @Volatile var currentLocalAddress: String = ""
+            private set
+        @Volatile var currentPort: Int = DEFAULT_PORT
             private set
 
         fun isRunning() = instance != null && currentState.first != "stopped" && currentState.first != "error"

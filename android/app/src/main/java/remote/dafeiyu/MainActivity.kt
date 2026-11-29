@@ -1,6 +1,8 @@
 package remote.dafeiyu
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
@@ -16,6 +18,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -30,6 +33,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var fpsInput: EditText
     private lateinit var bitrateInput: EditText
     private lateinit var allowInput: CheckBox
+    private lateinit var bootReminder: CheckBox
+    private lateinit var copyCodeButton: Button
+    private lateinit var reachableAddressView: TextView
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
     private lateinit var accessibilityButton: Button
@@ -60,11 +66,13 @@ class MainActivity : ComponentActivity() {
                 val message = getString(R.string.host_start_permission_lost)
                 DfyNative.reportLocal("stopped", message)
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                resetPasswordInput()
             } else {
                 startService(result.resultCode, result.data!!)
             }
         } else {
             clearPendingStart()
+            resetPasswordInput()
             DfyNative.reportLocal("stopped", getString(R.string.host_projection_denied))
         }
     }
@@ -72,6 +80,14 @@ class MainActivity : ComponentActivity() {
     private val notificationLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { beginProjection() }
+
+    private val bootNotificationLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        bootReminder.isChecked = granted
+        HostPreferences.setBootReminder(this, granted)
+        if (!granted) Toast.makeText(this, R.string.host_boot_permission_required, Toast.LENGTH_LONG).show()
+    }
 
     private val statsRefresh = object : Runnable {
         override fun run() {
@@ -87,11 +103,16 @@ class MainActivity : ComponentActivity() {
         DfyNative.addListener(stateListener)
         displayState = RemoteService.currentState
         renderState()
+        if (intent.getBooleanExtra(EXTRA_BOOT_REMINDER, false)) {
+            Toast.makeText(this, R.string.host_boot_open_message, Toast.LENGTH_LONG).show()
+            intent.removeExtra(EXTRA_BOOT_REMINDER)
+        }
     }
 
     override fun onResume() {
         super.onResume()
         renderGestureState()
+        renderReachableAddress()
         handler.post(statsRefresh)
     }
 
@@ -117,7 +138,7 @@ class MainActivity : ComponentActivity() {
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = 20.dp
-            setPadding(pad, 12.dp, pad, 32.dp)
+            setPadding(pad, 12.dp, pad, 56.dp)
         }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -125,12 +146,19 @@ class MainActivity : ComponentActivity() {
             addView(content, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
         }
         root.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        root.addView(
+            UiTheme.footer(this, getString(R.string.footer_copyright)),
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM
+            },
+        )
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitContentWidth() }
 
         content.addView(header())
         content.addView(roleCard())
         content.addView(privacyCard())
         content.addView(sessionCard())
+        content.addView(bootCard())
         content.addView(qualityCard())
         content.addView(gestureCard())
         content.addView(statusCard())
@@ -149,12 +177,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun header(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
         setPadding(4.dp, 12.dp, 4.dp, 20.dp)
-        addView(UiTheme.title(this@MainActivity, getString(R.string.host_title), large = true))
-        addView(UiTheme.body(this@MainActivity, getString(R.string.host_subtitle), muted = true).apply {
-            setPadding(0, 8.dp, 0, 0)
-        })
+        addView(ImageView(this@MainActivity).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            contentDescription = null
+        }, LinearLayout.LayoutParams(48.dp, 48.dp).apply { marginEnd = 14.dp })
+        addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(UiTheme.title(this@MainActivity, getString(R.string.host_title)).apply { textSize = 22f })
+            addView(UiTheme.body(this@MainActivity, getString(R.string.host_subtitle), muted = true).apply {
+                setPadding(0, 8.dp, 0, 0)
+            })
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
     }
 
     private fun roleCard(): View = UiTheme.card(this).apply {
@@ -190,6 +226,8 @@ class MainActivity : ComponentActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             contentDescription = getString(R.string.host_password_label)
             isSaveEnabled = false
+            setText(ViewerHelpers.generatePassword())
+            setSelection(text.length)
         }
         addView(passwordInput, fieldParams())
         val portRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
@@ -221,6 +259,46 @@ class MainActivity : ComponentActivity() {
         addView(buttons, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = 16.dp
         })
+        reachableAddressView = UiTheme.body(this@MainActivity, muted = true).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 12f
+            setTextIsSelectable(true)
+            setPadding(0, 12.dp, 0, 0)
+        }
+        addView(reachableAddressView)
+        copyCodeButton = UiTheme.button(this@MainActivity, getString(R.string.host_copy_code)).apply {
+            setOnClickListener { copyConnectionCode() }
+        }
+        addView(copyCodeButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = 8.dp
+        })
+        renderReachableAddress()
+    }
+
+    private fun bootCard(): View = UiTheme.card(this@MainActivity).apply {
+        addView(UiTheme.sectionTitle(this@MainActivity, getString(R.string.host_boot_toggle)))
+        addView(UiTheme.body(this@MainActivity, getString(R.string.host_boot_body), muted = true).apply { setPadding(0, 8.dp, 0, 0) })
+        bootReminder = CheckBox(this@MainActivity).apply {
+            text = getString(R.string.host_boot_toggle)
+            textSize = 15f
+            setTextColor(UiTheme.text)
+            minHeight = 52.dp
+            buttonTintList = android.content.res.ColorStateList.valueOf(UiTheme.primary)
+            isChecked = HostPreferences.bootReminder(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                if (!checked) {
+                    HostPreferences.setBootReminder(this@MainActivity, false)
+                } else if (Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    HostPreferences.setBootReminder(this@MainActivity, true)
+                    bootNotificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    HostPreferences.setBootReminder(this@MainActivity, true)
+                }
+            }
+        }
+        addView(bootReminder, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 8.dp })
     }
 
     private fun qualityCard(): View = UiTheme.card(this).apply {
@@ -302,7 +380,7 @@ class MainActivity : ComponentActivity() {
         if (RemoteService.isRunning()) return
         clearFieldErrors()
         val password = passwordInput.text.toString()
-        if (password.toByteArray(Charsets.UTF_8).size !in 6..1024 || password.isBlank()) {
+        if (!ViewerHelpers.validPassword(password)) {
             passwordInput.error = getString(R.string.host_password_error)
             passwordInput.requestFocus()
             return
@@ -397,8 +475,14 @@ class MainActivity : ComponentActivity() {
             putExtra(RemoteService.EXTRA_ALLOW_INPUT, allowInput.isChecked)
         }
         startForegroundService(intent)
-        pendingStart = false
+        clearPendingStart()
         passwordInput.text.clear()
+    }
+
+    private fun resetPasswordInput() {
+        if (!::passwordInput.isInitialized) return
+        passwordInput.setText(ViewerHelpers.generatePassword())
+        passwordInput.setSelection(passwordInput.text.length)
     }
 
     private fun clearPendingStart() {
@@ -408,11 +492,53 @@ class MainActivity : ComponentActivity() {
         pendingConfiguration = null
     }
 
+    private fun copyConnectionCode() {
+        val secret = if (RemoteService.isRunning()) RemoteService.instance?.currentPassword() else passwordInput.text.toString()
+        if (secret == null || !ViewerHelpers.validPassword(secret)) {
+            passwordInput.error = getString(R.string.host_password_error)
+            return
+        }
+        if (secret.any { it.isWhitespace() || it.isISOControl() }) {
+            passwordInput.error = getString(R.string.host_password_code_error)
+            return
+        }
+        val port = if (RemoteService.isRunning()) RemoteService.currentPort else portInput.text.toString().toIntOrNull()
+        if (port == null || port !in 1..65_535) {
+            portInput.error = getString(R.string.host_port_error)
+            return
+        }
+        val address = HostNetwork.reachableAddress(this)
+        if (address == null) {
+            Toast.makeText(this, R.string.host_no_reachable_address, Toast.LENGTH_LONG).show()
+            return
+        }
+        val code = ViewerHelpers.formatConnectionCode(address, port, secret)
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText(getString(R.string.host_copy_code), code))
+        if (clipboard == null) {
+            Toast.makeText(this, R.string.host_clipboard_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
+        renderReachableAddress()
+        Toast.makeText(this, R.string.host_code_copied, Toast.LENGTH_SHORT).show()
+    }
+
     private fun stopRemote() {
         clearPendingStart()
         clearFieldErrors()
-        passwordInput.text.clear()
+        resetPasswordInput()
         startService(Intent(this, RemoteService::class.java).setAction(RemoteService.ACTION_STOP))
+    }
+
+    private fun renderReachableAddress() {
+        if (!::reachableAddressView.isInitialized) return
+        val address = HostNetwork.reachableAddress(this)
+        val port = if (RemoteService.isRunning()) RemoteService.currentPort else portInput.text.toString()
+        reachableAddressView.text = if (address == null) {
+            getString(R.string.host_no_reachable_address)
+        } else {
+            getString(R.string.host_reachable_address, ViewerHelpers.formatConnectionCode(address, port.toString().toIntOrNull() ?: RemoteService.DEFAULT_PORT, "").trim())
+        }
     }
 
     private fun renderState() {
@@ -443,6 +569,7 @@ class MainActivity : ComponentActivity() {
         }
         startButton.isEnabled = !running
         stopButton.isEnabled = running
+        renderReachableAddress()
     }
 
     private fun renderGestureState() {
@@ -459,6 +586,10 @@ class MainActivity : ComponentActivity() {
         contentDescription = label
         setText(String.format(java.util.Locale.ROOT, "%d", defaultValue))
         inputType = InputType.TYPE_CLASS_NUMBER
+    }
+
+    companion object {
+        const val EXTRA_BOOT_REMINDER = "dfy_boot_share_reminder"
     }
 }
 

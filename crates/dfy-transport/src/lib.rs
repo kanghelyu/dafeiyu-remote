@@ -39,11 +39,12 @@ pub mod util;
 
 use std::time::Duration;
 
+pub use auth::{validate_session_password, MAX_PASSWORD_BYTES, MIN_PASSWORD_CHARS};
 pub use ctrl::{CtrlChannel, CtrlReceiver, CtrlSender};
 pub use datagram::{send_input_move, send_video_frame, VideoReceiver, VideoSendStats};
 pub use endpoint::{
-    agent_endpoint_on_socket, bind_agent, bind_agent_random, bind_agent_with_identity, connect,
-    connect_on_socket,
+    agent_endpoint_on_socket, bind_agent, bind_agent_ipv6_on_port, bind_agent_random,
+    bind_agent_with_identity, connect, connect_on_socket,
 };
 pub use handshake::{
     client_handshake, client_handshake_context, client_handshake_context_for_session,

@@ -116,6 +116,17 @@ impl AgentHandler {
         Self::build(allow_input, allow_clipboard, recv_dir, None)
     }
 
+    /// Creates a handler whose absolute mouse coordinates are bound to one monitor.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn new_on_monitor(
+        allow_input: bool,
+        allow_clipboard: bool,
+        recv_dir: Option<PathBuf>,
+        monitor: dfy_input::MonitorRect,
+    ) -> Self {
+        Self::build(allow_input, allow_clipboard, recv_dir, Some(monitor))
+    }
+
     /// Creates a handler whose input backend follows the latest isolated X11 display.
     /// Physical clipboard access is deliberately not inherited by a virtual desktop.
     #[cfg(target_os = "linux")]
@@ -148,20 +159,22 @@ impl AgentHandler {
         allow_input: bool,
         allow_clipboard: bool,
         recv_dir: Option<PathBuf>,
-        #[allow(unused_variables)] display: Option<&str>,
+        #[allow(unused_variables)] monitor: Option<dfy_input::MonitorRect>,
     ) -> Self {
         let input = if allow_input {
             let created = {
                 #[cfg(target_os = "linux")]
                 {
-                    display.map_or_else(
-                        || InjectHandler::new().map_err(|err| err.context("创建输入注入后端失败")),
-                        InjectHandler::on_display,
-                    )
+                    let _ = monitor;
+                    InjectHandler::new().map_err(|err| err.context("创建输入注入后端失败"))
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
-                    let _ = display;
+                    monitor.map_or_else(InjectHandler::new, InjectHandler::on_monitor)
+                }
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+                {
+                    let _ = monitor;
                     InjectHandler::new()
                 }
             };

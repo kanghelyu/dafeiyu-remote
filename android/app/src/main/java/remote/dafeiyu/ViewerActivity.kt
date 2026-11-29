@@ -1,5 +1,7 @@
 package remote.dafeiyu
 
+import android.app.AlertDialog
+import android.content.ClipboardManager
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -21,6 +23,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -28,6 +31,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Remote viewer entry point. The controlled-end MainActivity remains independent. */
@@ -36,6 +40,9 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
     private lateinit var port: EditText
     private lateinit var password: EditText
     private lateinit var fingerprint: EditText
+    private lateinit var deviceName: EditText
+    private lateinit var savePassword: CheckBox
+    private lateinit var savedDevices: LinearLayout
     private lateinit var connect: Button
     private lateinit var disconnect: Button
     private lateinit var localControl: CheckBox
@@ -47,6 +54,7 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
     private lateinit var qualityBitrate: EditText
     private lateinit var applyQuality: Button
     private lateinit var resetQuality: Button
+    private lateinit var footer: TextView
     private lateinit var qualityView: TextView
     private lateinit var stateView: TextView
     private lateinit var detailView: TextView
@@ -183,6 +191,7 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
         portraitRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         wideRoot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         videoShell = buildVideoShell()
+        footer = UiTheme.footer(this, getString(R.string.footer_copyright))
         settingsScroll = ScrollView(this).apply {
             isFillViewport = true
             clipToPadding = false
@@ -196,6 +205,7 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
         settingsScroll.addView(form, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         addVideoSurface()
         buildConnectionCard()
+        buildSavedDevicesCard()
         buildControlCard()
         buildQualityCard()
         buildStatsCard()
@@ -211,6 +221,10 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
             gravity = Gravity.CENTER_VERTICAL
             setPadding(16.dp, 8.dp, 16.dp, 10.dp)
         }
+        header.addView(ImageView(this@ViewerActivity).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            contentDescription = null
+        }, LinearLayout.LayoutParams(42.dp, 42.dp).apply { marginEnd = 12.dp })
         val titles = LinearLayout(this@ViewerActivity).apply { orientation = LinearLayout.VERTICAL }
         titles.addView(UiTheme.title(this@ViewerActivity, getString(R.string.viewer_title)))
         titles.addView(UiTheme.body(this@ViewerActivity, getString(R.string.viewer_subtitle), muted = true).apply {
@@ -336,6 +350,20 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
             field.typeface = Typeface.MONOSPACE
             field.textSize = 14f
         }
+        addLabeledField(card, getString(R.string.viewer_device_name_optional), getString(R.string.viewer_device_name_hint)).also { deviceName = it }
+        savePassword = CheckBox(this).apply {
+            text = getString(R.string.viewer_save_password)
+            isChecked = true
+            textSize = 15f
+            setTextColor(UiTheme.text)
+            minHeight = 52.dp
+            buttonTintList = android.content.res.ColorStateList.valueOf(UiTheme.primary)
+        }
+        card.addView(savePassword, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 8.dp })
+        card.addView(UiTheme.body(this, getString(R.string.viewer_save_hint), muted = true).apply { textSize = 12f })
+        card.addView(UiTheme.button(this, getString(R.string.viewer_paste_code)).apply {
+            setOnClickListener { pasteConnectionCode() }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 8.dp })
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         connect = UiTheme.button(this, getString(R.string.connect), filled = true).apply { setOnClickListener { startConnection() } }
         disconnect = UiTheme.button(this, getString(R.string.disconnect)).apply { setOnClickListener { stopConnection() } }
@@ -344,6 +372,124 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
         card.addView(buttons, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 14.dp })
         form.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 12.dp })
     }
+
+    private fun buildSavedDevicesCard() {
+        val card = UiTheme.card(this)
+        card.addView(UiTheme.sectionTitle(this, getString(R.string.viewer_saved_title)))
+        card.addView(UiTheme.body(this, getString(R.string.viewer_saved_body), muted = true).apply { setPadding(0, 6.dp, 0, 0) })
+        savedDevices = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card.addView(savedDevices)
+        form.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 12.dp })
+        refreshSavedDevices()
+    }
+
+    private fun refreshSavedDevices() {
+        if (!::savedDevices.isInitialized) return
+        savedDevices.removeAllViews()
+        val devices = try {
+            ViewerCredentialStore.list(this)
+        } catch (_: Exception) {
+            savedDevices.addView(UiTheme.body(this, getString(R.string.viewer_saved_error), muted = true))
+            return
+        }
+        if (devices.isEmpty()) {
+            savedDevices.addView(UiTheme.body(this, getString(R.string.viewer_saved_empty), muted = true).apply { setPadding(0, 12.dp, 0, 4.dp) })
+            return
+        }
+        for (device in devices) {
+            val item = UiTheme.card(this).apply { setPadding(12.dp, 12.dp, 12.dp, 12.dp) }
+            item.addView(UiTheme.sectionTitle(this, deviceTitle(device)))
+            item.addView(UiTheme.body(this, formatEndpoint(device.host, device.port), muted = true).apply {
+                typeface = Typeface.MONOSPACE
+                textSize = 12f
+            })
+            val main = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            main.addView(UiTheme.button(this, getString(R.string.viewer_reconnect), filled = true).apply {
+                isEnabled = state != "connecting" && state != "connected"
+                setOnClickListener { reconnect(device) }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8.dp })
+            main.addView(UiTheme.button(this, getString(if (device.favorite) R.string.viewer_unfavorite else R.string.viewer_favorite)).apply {
+                setOnClickListener {
+                    val updated = runCatching { ViewerCredentialStore.setFavorite(this@ViewerActivity, device.id, !device.favorite) }
+                        .isSuccess
+                    if (!updated) Toast.makeText(this@ViewerActivity, R.string.viewer_saved_error, Toast.LENGTH_LONG).show()
+                    refreshSavedDevices()
+                }
+            })
+            item.addView(main, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 8.dp })
+            val secondary = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            secondary.addView(UiTheme.button(this, getString(R.string.viewer_rename)).apply {
+                setOnClickListener { renameDevice(device) }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8.dp })
+            secondary.addView(UiTheme.button(this, getString(R.string.viewer_delete)).apply {
+                setOnClickListener { deleteDevice(device) }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            item.addView(secondary, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            savedDevices.addView(item, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 10.dp })
+        }
+    }
+
+    private fun reconnect(device: ViewerCredentialStore.Device) {
+        val secret = try {
+            ViewerCredentialStore.loadSecret(this, device.id)
+        } catch (_: Exception) {
+            null
+        }
+        if (secret == null) {
+            Toast.makeText(this, R.string.viewer_saved_secret_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
+        host.setText(device.host)
+        port.setText(device.port.toString())
+        fingerprint.setText(device.fingerprint)
+        password.text.clear()
+        connectWith(device.host, device.port, secret, device.fingerprint)
+        try {
+            ViewerCredentialStore.touch(this, device.id)
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.viewer_saved_error, Toast.LENGTH_LONG).show()
+        }
+        refreshSavedDevices()
+    }
+
+    private fun renameDevice(device: ViewerCredentialStore.Device) {
+        val input = UiTheme.field(this, getString(R.string.viewer_device_name_optional)).apply {
+            setText(device.name)
+            setSelection(text.length)
+            setPadding(14.dp, 12.dp, 14.dp, 12.dp)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.viewer_rename)
+            .setView(input)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val requestedName = input.text.toString().trim().take(64)
+                val name = requestedName.ifBlank { deviceTitle(device) }
+                val saved = runCatching { ViewerCredentialStore.rename(this, device.id, name) }.isSuccess
+                if (!saved) Toast.makeText(this, R.string.viewer_saved_error, Toast.LENGTH_LONG).show()
+                refreshSavedDevices()
+            }
+            .show()
+    }
+
+    private fun deleteDevice(device: ViewerCredentialStore.Device) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.viewer_delete)
+            .setMessage(getString(R.string.viewer_delete_confirm, deviceTitle(device)))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val deleted = runCatching { ViewerCredentialStore.delete(this, device.id) }.isSuccess
+                if (!deleted) Toast.makeText(this, R.string.viewer_saved_error, Toast.LENGTH_LONG).show()
+                refreshSavedDevices()
+            }
+            .show()
+    }
+
+    private fun deviceTitle(device: ViewerCredentialStore.Device): String =
+        device.name.ifBlank { "${formatEndpoint(device.host, device.port)}" }
+
+    private fun formatEndpoint(host: String, port: Int): String =
+        ViewerHelpers.formatConnectionCode(host, port, "").trim()
 
     private fun buildControlCard() {
         val card = UiTheme.card(this)
@@ -441,6 +587,8 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
         portraitRoot.removeAllViews()
         wideRoot.removeAllViews()
         root.removeAllViews()
+        portraitRoot.setPadding(0, 0, 0, 24.dp)
+        wideRoot.setPadding(0, 0, 0, 24.dp)
         if (wide) {
             val settingsWidth = (widthDp * 0.40f).toInt().coerceIn(300, 440).dp
             wideRoot.addView(videoShell, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
@@ -452,34 +600,101 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
             portraitRoot.addView(settingsScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
             root.addView(portraitRoot, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         }
+        root.addView(
+            footer,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM
+            },
+        )
+    }
+
+    private fun pasteConnectionCode() {
+        // Clipboard access is intentionally limited to this explicit button click.
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        val clip = clipboard?.primaryClip
+        if (clip == null || clip.itemCount == 0) {
+            Toast.makeText(this, R.string.viewer_paste_empty, Toast.LENGTH_LONG).show()
+            return
+        }
+        val copied = clip.getItemAt(0).coerceToText(this).toString()
+        val parsed = if (copied.length > 1024) null else ViewerHelpers.parseConnectionCode(copied)
+        if (parsed == null) {
+            Toast.makeText(this, R.string.viewer_paste_invalid, Toast.LENGTH_LONG).show()
+            return
+        }
+        host.setText(parsed.host)
+        port.setText(parsed.port.toString())
+        password.setText(parsed.password)
+        fingerprint.text.clear()
+        deviceName.text.clear()
+        Toast.makeText(this, R.string.viewer_paste_filled, Toast.LENGTH_SHORT).show()
     }
 
     private fun startConnection() {
         listOf(host, port, fingerprint, password).forEach { it.error = null }
-        val address = host.text.toString().trim()
+        val address = host.text.toString().trim().removePrefix("[").removeSuffix("]")
         val parsedPort = port.text.toString().toIntOrNull()
-        if (address.isEmpty() || parsedPort == null || parsedPort !in 1..65535) {
-            host.error = getString(R.string.viewer_connection_error)
-            host.requestFocus()
+        val validHost = ViewerHelpers.validManualHost(address)
+        val validPort = parsedPort != null && parsedPort in 1..65535
+        if (!validHost || !validPort) {
+            if (!validHost) {
+                host.error = getString(R.string.viewer_host_error)
+                host.requestFocus()
+            } else {
+                port.error = getString(R.string.viewer_port_error)
+                port.requestFocus()
+            }
             return
         }
-        val pin = ViewerHelpers.normalizeFingerprint(fingerprint.text.toString())
-        if (pin == null) {
+        val pin = ViewerHelpers.normalizeFingerprint(fingerprint.text.toString().trim()).orEmpty()
+        if (fingerprint.text.toString().isNotBlank() && pin.isEmpty()) {
             fingerprint.error = getString(R.string.viewer_fingerprint_error)
             fingerprint.requestFocus()
             return
         }
         val secret = password.text.toString()
-        if (secret.toByteArray(Charsets.UTF_8).size !in 6..1024 || secret.isBlank()) {
+        if (!ViewerHelpers.validPassword(secret)) {
             password.error = getString(R.string.viewer_password_error)
             password.requestFocus()
             return
         }
+        if (savePassword.isChecked) saveEndpoint(address, parsedPort, secret, pin)
+        connectWith(address, parsedPort, secret, pin)
+    }
+
+    private fun saveEndpoint(address: String, parsedPort: Int, secret: String, pin: String) {
+        try {
+            val existing = ViewerCredentialStore.list(this).firstOrNull {
+                it.host.equals(address, ignoreCase = true) && it.port == parsedPort && it.fingerprint == pin
+            }
+            val requestedName = deviceName.text.toString().trim().take(64)
+            val device = ViewerCredentialStore.Device(
+                id = existing?.id ?: UUID.randomUUID().toString(),
+                name = requestedName.ifBlank { existing?.name.orEmpty() },
+                host = address,
+                port = parsedPort,
+                fingerprint = pin,
+                favorite = existing?.favorite ?: false,
+                lastUsedAt = System.currentTimeMillis(),
+            )
+            ViewerCredentialStore.save(this, device, secret)
+            deviceName.text.clear()
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.viewer_saved_error, Toast.LENGTH_LONG).show()
+        }
+        refreshSavedDevices()
+    }
+
+    private fun connectWith(address: String, parsedPort: Int, secret: String, pin: String) {
         password.text.clear()
         stopConnection()
         state = "connecting"
         detail = ""
-        pinView.text = getString(R.string.viewer_pin, ViewerHelpers.formatFingerprint(pin))
+        pinView.text = if (pin.isEmpty()) {
+            getString(R.string.viewer_pin_optional)
+        } else {
+            getString(R.string.viewer_pin, ViewerHelpers.formatFingerprint(pin))
+        }
         try {
             DfyControllerNative.connect(address, parsedPort, secret, pin)
             DfyControllerNative.setControlAllowed(localControl.isChecked)
@@ -713,6 +928,7 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
         applyQuality.isEnabled = canAdjustQuality()
         resetQuality.isEnabled = canAdjustQuality()
         surfaceView.keepScreenOn = connected
+        refreshSavedDevices()
         renderVideoState()
     }
 
@@ -777,6 +993,7 @@ class ViewerActivity : ComponentActivity(), DfyControllerNative.Listener, Surfac
 
     override fun onResume() {
         super.onResume()
+        refreshSavedDevices()
         ui.post(statsPoll)
     }
 

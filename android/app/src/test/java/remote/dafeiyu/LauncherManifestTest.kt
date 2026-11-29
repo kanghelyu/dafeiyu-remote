@@ -3,6 +3,7 @@ package remote.dafeiyu
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
 
@@ -31,11 +32,25 @@ class LauncherManifestTest {
             .map { it.androidName }
 
         assertEquals(listOf(".MainActivity"), launchers)
+        assertEquals("false", application.getAttributeNS(ANDROID_NS, "allowBackup"))
+        assertEquals("@xml/backup_rules", application.getAttributeNS(ANDROID_NS, "fullBackupContent"))
+        assertEquals("@xml/data_extraction_rules", application.getAttributeNS(ANDROID_NS, "dataExtractionRules"))
+
+        val receivers = application.children().filter { it.tagName == "receiver" }
+        val boot = receivers.single { it.androidName == ".BootReceiver" }
+        assertEquals("true", boot.getAttributeNS(ANDROID_NS, "exported"))
+        assertTrue(boot.children().flatMap { it.children() }.any {
+            it.tagName == "action" && it.androidName == "android.intent.action.BOOT_COMPLETED"
+        })
     }
 
     private fun Element.children(): List<Element> =
         (0 until childNodes.length).mapNotNull { childNodes.item(it) as? Element }
 
     private val Element.androidName: String
-        get() = getAttributeNS("http://schemas.android.com/apk/res/android", "name")
+        get() = getAttributeNS(ANDROID_NS, "name")
+
+    private companion object {
+        const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
+    }
 }

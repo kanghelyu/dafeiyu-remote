@@ -25,8 +25,10 @@ pub struct P2POptions {
     pub peer: Vec<SocketAddr>,
     /// 本端 UDP 端口（0 = 内核分配；固定端口便于人工交换候选）。
     pub local_port: u16,
-    /// 打洞窗口（默认 3 秒；局域网可更短）。
+    /// 打洞窗口（默认 8 秒；局域网可更短）。
     pub punch_timeout: Duration,
+    /// 无候选时是否阻塞读取 stdin；配置了中继时应关闭，直接回退。
+    pub allow_prompt: bool,
 }
 
 impl Default for P2POptions {
@@ -35,7 +37,8 @@ impl Default for P2POptions {
             stun: Vec::new(),
             peer: Vec::new(),
             local_port: 0,
-            punch_timeout: Duration::from_secs(3),
+            punch_timeout: Duration::from_secs(8),
+            allow_prompt: true,
         }
     }
 }
@@ -74,6 +77,9 @@ pub async fn prepare(role: &str, opts: &P2POptions) -> Result<P2PHandoff> {
     }
 
     let mut peers = opts.peer.clone();
+    if peers.is_empty() && !opts.allow_prompt {
+        anyhow::bail!("没有对端候选，已跳过 P2P 打洞（自动回退中继）");
+    }
     if peers.is_empty() {
         let prompt = format!(
             "[{role}] 请粘贴对端候选（逗号/空格分隔，回车确认；本端端口 {}）: ",
@@ -161,5 +167,21 @@ mod tests {
     fn rejects_garbage() {
         assert!(parse_candidates("not-an-addr").is_err());
         assert!(parse_candidates("").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn skips_prompt_when_relay_fallback_is_available() {
+        let opts = P2POptions {
+            stun: Vec::new(),
+            peer: Vec::new(),
+            local_port: 0,
+            punch_timeout: Duration::from_millis(50),
+            allow_prompt: false,
+        };
+        let error = match prepare("test", &opts).await {
+            Ok(_) => panic!("expected prompt-free failure"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("自动回退中继"), "unexpected error: {error}");
     }
 }

@@ -68,7 +68,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils x11-xserver-utils
-          cargo test -p dfy-vdisplay --test xvfb_integration -- --ignored --nocapture
+          if xdpyinfo -display :99 >/dev/null 2>&1; then
+            echo "Refusing to reuse an existing :99 display" >&2
+            exit 1
+          fi
+          Xvfb :99 -screen 0 1280x720x24 -ac -noreset -nolisten tcp &
+          existing_pid=$!
+          trap 'kill "$existing_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 50); do
+            if xdpyinfo -display :99 >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          xdpyinfo -display :99 >/dev/null
+          DFY_XVFB_EXISTING_DISPLAY=:99 cargo test -p dfy-vdisplay --test xvfb_integration -- --ignored --nocapture --test-threads=1
 
       - name: End-to-end selftest
         run: cargo run -p dfy-cli -- selftest

@@ -1,5 +1,7 @@
 package remote.dafeiyu
 
+import java.security.SecureRandom
+
 /** Pure helpers shared by the viewer UI and local JVM tests. */
 object ViewerHelpers {
     enum class ViewerLayout { PORTRAIT, WIDE }
@@ -9,6 +11,113 @@ object ViewerHelpers {
         widthDp >= 720f -> ViewerLayout.WIDE
         widthDp >= 600f && widthDp > heightDp -> ViewerLayout.WIDE
         else -> ViewerLayout.PORTRAIT
+    }
+
+    const val DEFAULT_PORT = 24_443
+    private const val MAX_CODE_BYTES = 1024
+    private const val MAX_HOST_LENGTH = 255
+    private const val PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+    data class ConnectionCode(val host: String, val port: Int, val password: String)
+
+    fun validPassword(value: String): Boolean =
+        value.length <= MAX_CODE_BYTES &&
+            value.codePointCount(0, value.length) >= 6 &&
+            value.toByteArray(Charsets.UTF_8).size <= MAX_CODE_BYTES &&
+            value.isNotBlank()
+
+    fun validManualHost(value: String): Boolean {
+        val host = value.trim()
+        if (host.isEmpty() || host.length > MAX_HOST_LENGTH || host.any { it.isWhitespace() || it.isISOControl() }) return false
+        if ('/' in host || '?' in host || '#' in host || '@' in host) return false
+        return !(host.startsWith("[") && !host.endsWith("]")) && !host.contains("://")
+    }
+
+    /** Parses exactly two bounded tokens: an IPv4/bracketed-IPv6 endpoint and a password. */
+    fun parseConnectionCode(value: String): ConnectionCode? {
+        if (value.length > MAX_CODE_BYTES || value.toByteArray(Charsets.UTF_8).size > MAX_CODE_BYTES) return null
+        val tokens = value.trim().split(Regex("[\\s\\p{Z}]+")).filter { it.isNotEmpty() }
+        if (tokens.size != 2) return null
+        val endpoint = parseEndpoint(tokens[0]) ?: return null
+        val password = tokens[1]
+        if (password.any { it.isWhitespace() || it.isISOControl() } || !validPassword(password)) return null
+        return ConnectionCode(endpoint.first, endpoint.second, password)
+    }
+
+    fun formatConnectionCode(host: String, port: Int, password: String): String {
+        val displayHost = if (':' in host && !host.startsWith("[")) "[$host]" else host
+        return "$displayHost:$port $password"
+    }
+
+    fun generatePassword(length: Int = 16, random: SecureRandom = SecureRandom()): String {
+        require(length in 6..128) { "Password length must be in 6..128" }
+        return buildString(length) {
+            repeat(length) { append(PASSWORD_ALPHABET[random.nextInt(PASSWORD_ALPHABET.length)]) }
+        }
+    }
+
+    private fun parseEndpoint(value: String): Pair<String, Int>? {
+        if (value.isEmpty() || value.length > MAX_HOST_LENGTH + 8) return null
+        if (value.startsWith("[")) {
+            val close = value.indexOf(']')
+            if (close <= 1) return null
+            val host = value.substring(1, close)
+            if (!validIpv6(host)) return null
+            if (close == value.lastIndex) return host to DEFAULT_PORT
+            if (value[close + 1] != ':') return null
+            val port = parsePort(value.substring(close + 2)) ?: return null
+            return host to port
+        }
+        val colons = value.count { it == ':' }
+        if (colons > 1) return null // Unbracketed IPv6 is deliberately not ambiguous.
+        if (colons == 0) return value.takeIf { validIpv4(it) }?.let { it to DEFAULT_PORT }
+        val host = value.substringBeforeLast(':')
+        val port = parsePort(value.substringAfterLast(':')) ?: return null
+        return if (validIpv4(host)) host to port else null
+    }
+
+    private fun parsePort(value: String): Int? {
+        if (value.isEmpty() || value.length > 5 || value.any { it !in '0'..'9' }) return null
+        return value.toIntOrNull()?.takeIf { it in 1..65_535 }
+    }
+
+    private fun validIpv4(value: String): Boolean {
+        val parts = value.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it in '0'..'9' } &&
+                (part.length == 1 || part[0] != '0') && (part.toIntOrNull() ?: 256) <= 255
+        }
+    }
+
+    private fun validIpv6(value: String): Boolean {
+        if (value.isEmpty() || value.length > 45 || ':' !in value || '%' in value) return false
+        val compressed = "::" in value
+        if (compressed && value.indexOf("::") != value.lastIndexOf("::")) return false
+        val sides = if (compressed) value.split("::", limit = 2) else listOf(value, "")
+        val left = parseIpv6Groups(sides[0], allowEmpty = compressed)
+        val right = parseIpv6Groups(sides[1], allowEmpty = compressed)
+        if (left == null || right == null) return false
+        val count = left.size + right.size
+        return if (compressed) count < 8 else count == 8
+    }
+
+    /** Converts an optional embedded IPv4 tail into two hexadecimal groups. */
+    private fun parseIpv6Groups(value: String, allowEmpty: Boolean): List<String>? {
+        if (value.isEmpty()) return if (allowEmpty) emptyList() else null
+        val groups = value.split(':')
+        var count = 0
+        for ((index, group) in groups.withIndex()) {
+            if (group.isEmpty()) return null
+            if (index == groups.lastIndex && '.' in group) {
+                if (!validIpv4(group)) return null
+                count += 2
+            } else {
+                if (group.length !in 1..4 || group.any { it !in "0123456789abcdefABCDEF" }) return null
+                count++
+            }
+        }
+        return List(count) { "" }
     }
 
     fun normalizeFingerprint(value: String): String? {
@@ -83,7 +192,7 @@ object ViewerHelpers {
             startY = py
             x = normalized.first
             y = normalized.second
-            return listOf(Input.Button(1, true, x, y))
+            return listOf(Input.Move(x, y), Input.Button(1, true, x, y))
         }
 
         fun move(px: Float, py: Float, normalized: Pair<Int, Int>): List<Input> {

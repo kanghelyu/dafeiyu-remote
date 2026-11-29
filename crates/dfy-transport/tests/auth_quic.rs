@@ -10,15 +10,15 @@ use dfy_proto::{
     PROTO_MINOR,
 };
 use dfy_transport::{
-    bind_agent_random, client_handshake, client_tls, connect, server_handshake, CtrlChannel,
-    ServerAuth,
+    bind_agent_ipv6_on_port, bind_agent_random, client_handshake, client_tls, connect,
+    server_handshake, CtrlChannel, ServerAuth, TlsIdentity,
 };
 use hmac::{Hmac, Mac};
 use quinn::{Connection, Endpoint};
 use sha2::Sha256;
 use tokio::sync::Mutex;
 
-const PASSWORD: &str = "local-test-password";
+const PASSWORD: &str = "abc123";
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 // 多个测试同时发起正常握手会触发真实全局 KDF 过载保护。串行化这些安全场景。
 static TEST_LOCK: Mutex<()> = Mutex::const_new(());
@@ -539,6 +539,28 @@ async fn certificate_pin_mismatch_fails_quic_tls() -> Result<()> {
     .await?;
     assert!(client.is_err(), "mismatched certificate pin was accepted");
     assert!(server.is_err(), "server completed mismatched TLS handshake");
+    server_ep.close(0u32.into(), b"test done");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ipv6_companion_accepts_a_real_quic_connection() -> Result<()> {
+    let identity = TlsIdentity::generate("dfy-agent")?;
+    let tls = client_tls(Some(identity.fingerprint()))?;
+    let server_ep = bind_agent_ipv6_on_port(0, identity)?;
+    let port = server_ep.local_addr()?.port();
+    assert!(server_ep.local_addr()?.is_ipv6());
+    let addr: SocketAddr = format!("[::1]:{port}").parse()?;
+    let (server, client) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(accept(&server_ep), connect(addr, tls))
+    })
+    .await?;
+    assert!(
+        server.is_ok(),
+        "IPv6 client connection failed: {:?}",
+        server.err()
+    );
+    assert!(client.is_ok(), "IPv6 dial failed: {:?}", client.err());
     server_ep.close(0u32.into(), b"test done");
     Ok(())
 }

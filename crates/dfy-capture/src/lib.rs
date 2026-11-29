@@ -263,6 +263,8 @@ impl From<anyhow::Error> for CaptureError {
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
+mod session;
+#[cfg(windows)]
 mod wgc;
 #[cfg(windows)]
 pub use dxgi::DxgiCapturer;
@@ -288,6 +290,22 @@ pub use stub::DxgiCapturer;
 
 /// The crate version, for handshake/diagnostics messages.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Whether capture and input can target the current interactive desktop.
+///
+/// Windows fails closed when the input desktop is unavailable or is not `Default`, including
+/// Winlogon and UAC secure desktops. This never switches desktops or grants access to them.
+/// Other platforms currently return `true`; their backend permission checks still apply.
+#[cfg(windows)]
+pub use session::interactive_session_available;
+
+/// Whether capture and input can target the current interactive desktop.
+///
+/// Non-Windows backends enforce their own display and permission requirements.
+#[cfg(not(windows))]
+pub const fn interactive_session_available() -> bool {
+    true
+}
 
 #[cfg(test)]
 mod tests {

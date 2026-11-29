@@ -7,11 +7,12 @@
 //! `cargo test -p dfy-vdisplay --target x86_64-unknown-linux-gnu --test xvfb_integration -- --ignored`
 //!
 //! Requires Xvfb, xdpyinfo and xrandr on PATH. Only displays allocated by this test are
-//! touched; existing displays (including a lab's physical/virtual desktop) are not used.
+//! modified; the coexistence test reads an explicitly supplied disposable existing display.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use dfy_vdisplay::{
     create_backend, linux_xvfb::XvfbBackend, VirtualDisplayBackend, VirtualDisplaySpec,
 };
@@ -157,6 +158,136 @@ fn creates_independent_displays_resizes_recovers_and_destroys() {
     );
     backend.destroy(first).expect("destroy first display");
     assert!(!second_display_is_connectable(&recreated_display));
+}
+
+#[test]
+#[ignore = "requires DFY_XVFB_EXISTING_DISPLAY and a disposable Linux X11 host"]
+fn coexists_with_existing_display_and_isolates_capture_and_input() -> anyhow::Result<()> {
+    use dfy_capture::LinuxCapturer;
+    use dfy_input::{create_sink_on_display, InputEvent};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, CreateGCAux, Rectangle};
+
+    let existing = std::env::var("DFY_XVFB_EXISTING_DISPLAY")
+        .context("DFY_XVFB_EXISTING_DISPLAY must name a disposable existing X11 display")?;
+    let parent_display = std::env::var("DISPLAY").ok();
+    anyhow::ensure!(
+        second_display_is_connectable(&existing),
+        "existing display {existing} must be connectable"
+    );
+    let existing_info = xdpyinfo(&existing);
+    let existing_monitors = LinuxCapturer::monitors_on_display(&existing)?;
+    let mut existing_capture = LinuxCapturer::on_display(&existing, 0)?;
+    let existing_before = existing_capture
+        .capture(0)?
+        .expect("existing display frame");
+    let (observer, screen_index) = x11rb::connect(Some(existing.as_str()))?;
+    let existing_root = observer.setup().roots[screen_index].root;
+    let existing_pointer = observer.query_pointer(existing_root)?.reply()?;
+    drop(observer);
+
+    let backend = XvfbBackend::new()?;
+    let spec = VirtualDisplaySpec::new(320, 240, 60, 96, "dfy-xvfb-coexistence");
+    let id = backend.create(&spec)?;
+    let endpoint = backend.display_name(id)?;
+    assert_ne!(
+        endpoint, existing,
+        "managed display must use another X server"
+    );
+    assert_eq!(std::env::var("DISPLAY").ok(), parent_display);
+    let mut virtual_capture = LinuxCapturer::on_display(&endpoint, 0)?;
+    let virtual_before = virtual_capture.capture(0)?.expect("virtual display frame");
+    assert_eq!((virtual_before.width, virtual_before.height), (320, 240));
+    assert_eq!(
+        LinuxCapturer::monitors_on_display(&existing)?,
+        existing_monitors
+    );
+
+    let (connection, screen_index) = x11rb::connect(Some(endpoint.as_str()))?;
+    let root = connection.setup().roots[screen_index].root;
+    let gc = connection.generate_id()?;
+    connection
+        .create_gc(
+            gc,
+            root,
+            &CreateGCAux {
+                foreground: Some(0x00FF00),
+                ..Default::default()
+            },
+        )?
+        .check()?;
+    connection
+        .poly_fill_rectangle(
+            root,
+            gc,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 240,
+            }],
+        )?
+        .check()?;
+    connection.free_gc(gc)?.check()?;
+    drop(connection);
+    let virtual_after = virtual_capture.capture(0)?.expect("painted virtual frame");
+    assert_eq!(virtual_before.data.len(), virtual_after.data.len());
+    let changed_pixels = (0..virtual_before.data.len())
+        .step_by(4)
+        .filter(|&offset| {
+            virtual_before.data[offset..offset + 4] != virtual_after.data[offset..offset + 4]
+        })
+        .count();
+    assert!(
+        changed_pixels > 0,
+        "capture must read the selected X server"
+    );
+    assert!((0..virtual_after.data.len())
+        .step_by(4)
+        .any(|offset| virtual_after.data[offset..offset + 4] == [0, 255, 0, 255]));
+    let existing_after = existing_capture.capture(0)?.unwrap();
+    assert!(
+        existing_after.data == existing_before.data,
+        "virtual capture must not change the existing display"
+    );
+
+    let mut virtual_input = create_sink_on_display(&endpoint)?;
+    virtual_input.inject(&InputEvent::MouseMoveAbs {
+        x: 123,
+        y: 234,
+        width: 320,
+        height: 240,
+    })?;
+    let (observer, screen_index) = x11rb::connect(Some(endpoint.as_str()))?;
+    let root = observer.setup().roots[screen_index].root;
+    let pointer = observer.query_pointer(root)?.reply()?;
+    assert_eq!((pointer.root_x, pointer.root_y), (123, 234));
+    drop(observer);
+    let (observer, screen_index) = x11rb::connect(Some(existing.as_str()))?;
+    let root = observer.setup().roots[screen_index].root;
+    let pointer = observer.query_pointer(root)?.reply()?;
+    assert_eq!(
+        (pointer.root_x, pointer.root_y),
+        (existing_pointer.root_x, existing_pointer.root_y)
+    );
+    drop(observer);
+
+    backend.update(id, &VirtualDisplaySpec::new(256, 192, 60, 96, "ignored"))?;
+    assert_geometry(&endpoint, 256, 192);
+    assert_eq!(xdpyinfo(&existing), existing_info);
+    assert_eq!(
+        LinuxCapturer::monitors_on_display(&existing)?,
+        existing_monitors
+    );
+    backend.destroy(id)?;
+    assert!(second_display_is_connectable(&existing));
+    assert_eq!(xdpyinfo(&existing), existing_info);
+    assert!(
+        existing_capture.capture(0)?.unwrap().data == existing_before.data,
+        "destroying the managed display must not change the existing display"
+    );
+    assert_eq!(std::env::var("DISPLAY").ok(), parent_display);
+    Ok(())
 }
 
 fn second_display_is_connectable(display: &str) -> bool {

@@ -15,6 +15,7 @@ use dfy_session::{
 /// MFT H.264 编码器适配器（输入 BGRA8，输出 Annex-B）。
 pub struct MftEncoderAdapter {
     inner: Box<dyn dfy_codec::VideoEncoder>,
+    config: dfy_codec::EncoderConfig,
 }
 
 impl MftEncoderAdapter {
@@ -22,6 +23,7 @@ impl MftEncoderAdapter {
     pub fn new(cfg: &dfy_codec::EncoderConfig) -> Result<Self> {
         Ok(Self {
             inner: dfy_codec::create_encoder(cfg)?,
+            config: cfg.clone(),
         })
     }
 }
@@ -41,6 +43,17 @@ impl SessionEncoder for MftEncoderAdapter {
 
     fn request_keyframe(&mut self) {
         self.inner.request_keyframe();
+    }
+
+    fn runtime_settings(&self) -> Option<dfy_session::RuntimeSettings> {
+        Some(dfy_session::RuntimeSettings {
+            fps: self.config.fps,
+            bitrate_kbps: self.config.bitrate_kbps,
+            resolution: Some(dfy_session::EncodeResolution {
+                width: self.config.width,
+                height: self.config.height,
+            }),
+        })
     }
 
     fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
@@ -178,7 +191,21 @@ mod tests {
     fn encoder_adapter_forwards_flushed_frames() {
         let mut adapter = MftEncoderAdapter {
             inner: Box::new(FlushProbeEncoder),
+            config: dfy_codec::EncoderConfig {
+                codec: dfy_codec::Codec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                bitrate_kbps: 8000,
+                keyframe_interval: 60,
+                prefer_hardware: false,
+            },
         };
+        let settings = SessionEncoder::runtime_settings(&adapter).unwrap();
+        assert_eq!(settings.fps, 30);
+        assert_eq!(settings.bitrate_kbps, 8000);
+        assert_eq!(settings.resolution.unwrap().width, 1920);
+        assert_eq!(settings.resolution.unwrap().height, 1080);
         let frames = SessionEncoder::flush(&mut adapter).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].data, b"drained");

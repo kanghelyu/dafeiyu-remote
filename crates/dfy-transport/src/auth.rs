@@ -14,6 +14,20 @@ use sha2::Sha256;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
+pub const MIN_PASSWORD_CHARS: usize = 6;
+pub const MAX_PASSWORD_BYTES: usize = 1024;
+
+/// Validates product-facing session credentials without changing the wire protocol.
+pub fn validate_session_password(password: &str) -> Result<()> {
+    ensure!(
+        password.chars().count() >= MIN_PASSWORD_CHARS
+            && password.len() <= MAX_PASSWORD_BYTES
+            && !password.trim().is_empty(),
+        "会话口令至少 6 个字符（UTF-8 不超过 1024 字节），且不能全为空白"
+    );
+    Ok(())
+}
+
 pub(crate) const AUTH_VERSION: u32 = 2;
 pub(crate) const AUTH_MIN_PROTO_MINOR: u32 = 2;
 pub(crate) const NONCE_LEN: usize = 32;
@@ -197,6 +211,16 @@ mod tests {
             client_nonce: vec![1; NONCE_LEN],
             resume_session_id: Vec::new(),
         }
+    }
+
+    #[test]
+    fn session_password_policy_counts_characters_and_caps_utf8_bytes() {
+        assert!(validate_session_password("abc123").is_ok());
+        assert!(validate_session_password("😀😀😀").is_err());
+        assert!(validate_session_password("éééééé").is_ok());
+        assert!(validate_session_password("      ").is_err());
+        assert!(validate_session_password(&"x".repeat(MAX_PASSWORD_BYTES)).is_ok());
+        assert!(validate_session_password(&"x".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
     }
 
     #[test]

@@ -11,6 +11,7 @@ TARGETS = {
     "x86_64-unknown-linux-gnu": ("elf", 62),
     "aarch64-unknown-linux-gnu": ("elf", 183),
     "x86_64-pc-windows-msvc": ("pe", 0x8664),
+    "x86_64-pc-windows-gnu": ("pe", 0x8664),
     "x86_64-apple-darwin": ("mach", 0x01000007),
     "aarch64-apple-darwin": ("mach", 0x0100000C),
 }

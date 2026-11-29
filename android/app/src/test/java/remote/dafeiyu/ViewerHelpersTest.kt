@@ -16,6 +16,57 @@ class ViewerHelpersTest {
         assertEquals(ViewerHelpers.ViewerLayout.PORTRAIT, ViewerHelpers.viewerLayoutMode(600f, 600f))
     }
 
+    @Test fun passwordCountsCharactersAndCapsUtf8Bytes() {
+        assertTrue(ViewerHelpers.validPassword("abc123"))
+        assertTrue(ViewerHelpers.validPassword("éééééé"))
+        assertFalse(ViewerHelpers.validPassword("abc12"))
+        assertFalse(ViewerHelpers.validPassword("😀😀😀"))
+        assertFalse(ViewerHelpers.validPassword("      "))
+        assertTrue(ViewerHelpers.validPassword("x".repeat(1024)))
+        assertFalse(ViewerHelpers.validPassword("x".repeat(1025)))
+    }
+
+    @Test fun connectionCodeParsesIpv4AndBracketedIpv6WithDefaultPort() {
+        val ipv4 = ViewerHelpers.parseConnectionCode("  192.168.1.20 abc123  ")!!
+        assertEquals("192.168.1.20", ipv4.host)
+        assertEquals(24443, ipv4.port)
+        assertEquals("abc123", ipv4.password)
+        val explicit = ViewerHelpers.parseConnectionCode("192.168.1.20:65535 会话口令测试")!!
+        assertEquals(65535, explicit.port)
+        val ipv6 = ViewerHelpers.parseConnectionCode("[2001:db8::1]:24443 abc123")!!
+        assertEquals("2001:db8::1", ipv6.host)
+        val compressed = ViewerHelpers.parseConnectionCode("[::ffff:192.0.2.1] abc123")!!
+        assertEquals("::ffff:192.0.2.1", compressed.host)
+        assertEquals(24443, compressed.port)
+        val ipv6Default = ViewerHelpers.parseConnectionCode("[2001:db8::2] abc123")!!
+        assertEquals("2001:db8::2", ipv6Default.host)
+        assertEquals(24443, ipv6Default.port)
+    }
+
+    @Test fun connectionCodeRejectsInvalidEndpointsTokensPortsAndOversizeInput() {
+        val invalid = listOf(
+            "", "192.168.1.20", "192.168.1.20 abc123 extra", "192.168.1.20:0 abc123",
+            "192.168.1.20:65536 abc123", "192.168.1.20:+24443 abc123", "192.168.1.20:abc abc123",
+            "256.1.1.1 abc123", "01.2.3.4 abc123", "example.com abc123", "::1 abc123",
+            "[2001:db8::zz]:24443 abc123", "[1::2::3]:24443 abc123",
+            "[192.0.2.1]:24443 abc123", "192.168.1.20 abcde", "192.168.1.20 abc def",
+            "192.168.1.20 😀😀😀", "192.168.1.20 " + "x".repeat(1019),
+        )
+        invalid.forEach { assertNull(it, ViewerHelpers.parseConnectionCode(it)) }
+        assertNull(ViewerHelpers.parseConnectionCode("192.168.1.20 " + "é".repeat(506)))
+        assertNotNull(ViewerHelpers.parseConnectionCode("192.168.1.20 " + "é".repeat(505)))
+    }
+
+    @Test fun generatedPasswordAndConnectionCodeUseTheDesktopFormat() {
+        val password = ViewerHelpers.generatePassword()
+        assertEquals(16, password.codePointCount(0, password.length))
+        assertTrue(password.all { it.isLetterOrDigit() })
+        assertEquals("[2001:db8::1]:24443 abc123", ViewerHelpers.formatConnectionCode("2001:db8::1", 24443, "abc123"))
+        assertEquals(ViewerHelpers.parseConnectionCode("192.0.2.1:1 abc123"), ViewerHelpers.parseConnectionCode(
+            ViewerHelpers.formatConnectionCode("192.0.2.1", 1, "abc123")
+        ))
+    }
+
     @Test fun fingerprintRequiresExactlySixtyFourHexDigits() {
         val pin = "AB".repeat(32)
         assertEquals(pin.lowercase(), ViewerHelpers.normalizeFingerprint("AB:".repeat(31) + "AB"))
@@ -39,7 +90,7 @@ class ViewerHelpersTest {
     @Test fun stationaryTouchBecomesRightClickAndAlwaysReleasesButtons() {
         val gesture = ViewerHelpers.TouchGesture()
         val down = gesture.begin(10f, 10f, 100 to 200)
-        assertTrue(down.single() is ViewerHelpers.Input.Button)
+        assertEquals(listOf(ViewerHelpers.Input.Move(100, 200), ViewerHelpers.Input.Button(1, true, 100, 200)), down)
         assertTrue(gesture.move(30f, 10f, 120 to 200).single() is ViewerHelpers.Input.Move)
         assertTrue(gesture.longPress().isEmpty())
         assertEquals(1, gesture.end().size)

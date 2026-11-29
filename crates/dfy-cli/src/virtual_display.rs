@@ -79,11 +79,11 @@ impl ManagedVirtualDisplays {
         Ok(selected)
     }
 
-    pub fn capture_endpoint(&self) -> Result<String> {
+    pub fn capture_endpoint(&self) -> Result<Option<String>> {
         self.refresh()?;
         self.backend
-            .capture_endpoint(self.selected)?
-            .with_context(|| "该虚拟显示后端尚未提供采集端点映射")
+            .capture_endpoint(self.selected)
+            .context("查询虚拟显示采集端点失败")
     }
 }
 

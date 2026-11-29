@@ -193,6 +193,8 @@ pub struct CaptureStats {
     pub capture_errors: u64,
     /// 编码失败次数。
     pub encode_errors: u64,
+    /// 因输入桌面不可用而暂停采集的次数。
+    pub session_pauses: u64,
     /// 成功应用的运行时设置命令数。
     pub settings_applied: u64,
     /// 设置命令失败数（包括不支持的控制和重建失败）。
@@ -217,7 +219,7 @@ pub struct FrameInput {
 impl FrameInput {
     /// 提交一份码流；队列已满或采集循环停止时丢弃新帧。
     pub fn push(&self, frame: EncodedFrame) -> bool {
-        if self.stop.load(Ordering::SeqCst) {
+        if self.stop.load(Ordering::SeqCst) || !dfy_capture::interactive_session_available() {
             return false;
         }
         if self.pause_when_idle.load(Ordering::SeqCst)
@@ -854,8 +856,27 @@ where
     let join = thread::Builder::new()
         .name("dfy-capture".into())
         .spawn(move || -> anyhow::Result<CaptureStats> {
-            let (mut capturer, mut encoder) = build()?;
             let mut stats = CaptureStats::default();
+            let mut interactive_available = true;
+            while !stop.load(Ordering::SeqCst) {
+                let available = dfy_capture::interactive_session_available();
+                if update_session_availability(
+                    available,
+                    &mut interactive_available,
+                    &keyframe,
+                    &mut stats,
+                ) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+                *stats_for_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = stats.clone();
+            }
+            if stop.load(Ordering::SeqCst) {
+                return Ok(stats);
+            }
+            let (mut capturer, mut encoder) = build()?;
             let mut consecutive_errors = 0u32;
             let mut current = initial;
             let mut source_size = capturer.dimensions();
@@ -899,6 +920,23 @@ where
                 {
                     thread::sleep(Duration::from_millis(20));
                     continue;
+                }
+                let available = dfy_capture::interactive_session_available();
+                let recovered = available && !interactive_available;
+                if !update_session_availability(
+                    available,
+                    &mut interactive_available,
+                    &keyframe,
+                    &mut stats,
+                ) {
+                    thread::sleep(Duration::from_millis(20));
+                    *stats_for_thread
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = stats.clone();
+                    continue;
+                }
+                if recovered {
+                    next_emit = Instant::now();
                 }
                 let captured = capturer.capture(cfg.capture_timeout_ms);
                 if capturer.take_recovery_request() {
@@ -1066,6 +1104,28 @@ fn normalized_fps(max_fps: u32) -> u32 {
     } else {
         max_fps
     }
+}
+
+fn update_session_availability(
+    available: bool,
+    was_available: &mut bool,
+    keyframe: &AtomicBool,
+    stats: &mut CaptureStats,
+) -> bool {
+    if available {
+        if !*was_available {
+            *was_available = true;
+            keyframe.store(true, Ordering::SeqCst);
+            debug!("交互桌面已恢复，请求新的关键帧");
+        }
+        return true;
+    }
+    if *was_available {
+        *was_available = false;
+        stats.session_pauses += 1;
+        warn!("输入桌面不可用，暂停采集且不注入输入");
+    }
+    false
 }
 
 fn frame_interval(fps: u32) -> Duration {
@@ -1385,6 +1445,43 @@ mod tests {
     use super::*;
     use crate::fake::{FakeCapturer, FakeEncoder};
     use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    #[test]
+    fn unavailable_session_pauses_once_and_recovery_requests_keyframe() {
+        let keyframe = AtomicBool::new(false);
+        let mut available = true;
+        let mut stats = CaptureStats::default();
+
+        assert!(update_session_availability(
+            true,
+            &mut available,
+            &keyframe,
+            &mut stats
+        ));
+        assert!(!update_session_availability(
+            false,
+            &mut available,
+            &keyframe,
+            &mut stats
+        ));
+        assert!(!update_session_availability(
+            false,
+            &mut available,
+            &keyframe,
+            &mut stats
+        ));
+        assert_eq!(stats.session_pauses, 1);
+        assert!(!keyframe.load(Ordering::SeqCst));
+
+        assert!(update_session_availability(
+            true,
+            &mut available,
+            &keyframe,
+            &mut stats
+        ));
+        assert!(keyframe.load(Ordering::SeqCst));
+        assert_eq!(stats.session_pauses, 1);
+    }
 
     #[test]
     fn external_frames_share_keyframe_and_stop_state() {

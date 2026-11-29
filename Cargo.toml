@@ -21,16 +21,22 @@ rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 sha2 = "0.10"
+socket2 = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 blake3 = "1"
 hex = "0.4"
 jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["alloc"] }
 
 dfy-proto = { path = "crates/dfy-proto" }
 dfy-transport = { path = "crates/dfy-transport" }
 dfy-session = { path = "crates/dfy-session" }
+dfy-secrets = { path = "crates/dfy-secrets" }
+dfy-lifecycle = { path = "crates/dfy-lifecycle" }
 
 [profile.release]
 opt-level = 2

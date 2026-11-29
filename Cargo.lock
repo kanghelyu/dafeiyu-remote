@@ -1332,20 +1332,25 @@ dependencies = [
  "dfy-codec",
  "dfy-files",
  "dfy-input",
+ "dfy-lifecycle",
  "dfy-p2p",
  "dfy-path",
  "dfy-proto",
  "dfy-relay",
  "dfy-relay-profiles",
+ "dfy-secrets",
  "dfy-session",
  "dfy-transport",
  "dfy-ui",
  "dfy-vdisplay",
  "ed25519-dalek",
  "hex",
+ "libc",
  "quinn",
  "rand 0.8.8",
  "rpassword",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1398,6 +1403,7 @@ name = "dfy-input"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "dfy-capture",
  "thiserror 2.0.21",
  "tracing",
  "windows 0.62.2",
@@ -1405,20 +1411,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "dfy-lifecycle"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "dfy-vdisplay",
+ "serde",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "dfy-manager"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
+ "dfy-lifecycle",
  "dfy-relay",
  "dfy-relay-profiles",
+ "dfy-secrets",
  "dfy-transport",
  "dfy-vdisplay",
  "eframe",
+ "hex",
  "png 0.18.1",
  "rand 0.8.8",
  "rfd",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "tracing",
@@ -1478,6 +1500,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dfy-secrets"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "hex",
+ "libc",
+ "sha2",
+ "windows 0.62.2",
+ "zeroize",
+]
+
+[[package]]
 name = "dfy-session"
 version = "0.2.2"
 dependencies = [
@@ -1510,6 +1544,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "sha2",
+ "socket2 0.4.10",
  "tokio",
  "tracing",
  "zeroize",
@@ -1534,7 +1569,10 @@ name = "dfy-vdisplay"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "dfy-capture",
+ "dfy-input",
  "windows 0.62.2",
+ "x11rb",
 ]
 
 [[package]]

@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -141,7 +142,15 @@ pub struct WgcCapturer {
 impl WgcCapturer {
     /// Creates a WGC capturer for the monitor at `monitor_index`.
     pub fn new(monitor_index: u32) -> Result<Self> {
-        let (mut monitor, hmonitor) = crate::dxgi::select_monitor(monitor_index)?;
+        Self::new_selected(crate::dxgi::select_monitor(monitor_index)?)
+    }
+
+    /// Creates a WGC capturer for the monitor identified by its stable device name.
+    pub fn new_for_monitor(monitor: &MonitorInfo) -> Result<Self> {
+        Self::new_selected(crate::dxgi::select_monitor_by_name(&monitor.name)?)
+    }
+
+    fn new_selected((mut monitor, hmonitor): (MonitorInfo, HMONITOR)) -> Result<Self> {
         let ro_apartment = match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
             Ok(()) => Some(RoApartmentGuard(true)),
             Err(error) if error.code() == RPC_E_CHANGED_MODE => None,
@@ -366,6 +375,26 @@ impl WindowsCapturer {
                 let capturer = crate::DxgiCapturer::new(monitor_index).with_context(|| {
                     format!("WGC initialization failed ({wgc_error:#}); DXGI fallback also failed")
                 })?;
+                Ok(Self {
+                    backend: WindowsCaptureBackend::Dxgi(capturer),
+                })
+            }
+        }
+    }
+
+    /// Creates a WGC capturer for the monitor identified by its stable device name.
+    pub fn new_for_monitor(monitor: &MonitorInfo) -> Result<Self> {
+        match WgcCapturer::new_for_monitor(monitor) {
+            Ok(capturer) => Ok(Self {
+                backend: WindowsCaptureBackend::Wgc(capturer),
+            }),
+            Err(wgc_error) => {
+                let capturer =
+                    crate::DxgiCapturer::new_for_monitor(monitor).with_context(|| {
+                        format!(
+                            "WGC initialization failed ({wgc_error:#}); DXGI fallback also failed"
+                        )
+                    })?;
                 Ok(Self {
                     backend: WindowsCaptureBackend::Dxgi(capturer),
                 })

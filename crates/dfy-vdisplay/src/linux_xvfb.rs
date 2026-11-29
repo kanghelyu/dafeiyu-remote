@@ -551,7 +551,7 @@ impl VirtualDisplayBackend for XvfbBackend {
     fn capabilities(&self) -> u32 {
         // Geometry updates work, but may require server recreation; do not claim the
         // stronger live resolution/refresh/DPI contract of DYNAMIC_MODES.
-        capability::MULTI_MONITOR
+        capability::MULTI_MONITOR | capability::GEOMETRY
     }
 }
 

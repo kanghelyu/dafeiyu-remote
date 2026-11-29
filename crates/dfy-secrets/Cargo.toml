@@ -1,0 +1,19 @@
+[package]
+name = "dfy-secrets"
+description = "Current-user desktop secret storage for Dafeiyu Remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+sha2.workspace = true
+zeroize = { version = "1", features = ["alloc"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

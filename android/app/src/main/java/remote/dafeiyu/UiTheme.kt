@@ -17,21 +17,22 @@ import androidx.core.view.WindowInsetsCompat
 
 /** Shared native visual language for the controlled and controlling Android roles. */
 internal object UiTheme {
-    val background = 0xFFF3F6FA.toInt()
-    val surface = 0xFFFFFFFF.toInt()
-    val surfaceMuted = 0xFFEAF0F6.toInt()
-    val primary = 0xFF245D88.toInt()
-    val primaryDark = 0xFF194665.toInt()
-    val accent = 0xFF0B7A69.toInt()
-    val text = 0xFF172536.toInt()
-    val muted = 0xFF5C6D80.toInt()
-    val border = 0xFFD9E2EB.toInt()
-    val success = 0xFF176B55.toInt()
-    val warning = 0xFF8A5A08.toInt()
-    val error = 0xFFB3261E.toInt()
-    val video = 0xFF101923.toInt()
-    val videoText = 0xFFF4F8FC.toInt()
-    val videoMuted = 0xFFAFBECC.toInt()
+    val background = 0xFF051042.toInt()
+    val surface = 0xFF0C2A73.toInt()
+    val surfaceMuted = 0xFF143781.toInt()
+    val primary = 0xFFFC7300.toInt()
+    val primaryDark = 0xFFC75A00.toInt()
+    val accent = 0xFF70AEFF.toInt()
+    val text = 0xFFFAF2DF.toInt()
+    val muted = 0xFFB4C1DE.toInt()
+    val border = 0xFF3454A2.toInt()
+    val success = 0xFF79F7B3.toInt()
+    val warning = 0xFFFFC46B.toInt()
+    val error = 0xFFFF8078.toInt()
+    val video = 0xFF030B32.toInt()
+    val videoText = 0xFFFAF2DF.toInt()
+    val videoMuted = 0xFFB4C1DE.toInt()
+    val onAccent = 0xFFFFFAF0.toInt()
 
     fun Int.dp(context: android.content.Context): Int = (this * context.resources.displayMetrics.density).toInt()
 
@@ -39,8 +40,8 @@ internal object UiTheme {
         activity.window.setStatusBarColor(background)
         activity.window.setNavigationBarColor(background)
         WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
         }
     }
 
@@ -127,14 +128,14 @@ internal object UiTheme {
             setTextColor(
                 ColorStateList(
                     arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
-                    intArrayOf(muted, if (filled) surface else primary),
+                    intArrayOf(muted, if (filled) onAccent else accent),
                 )
             )
             stateListAnimator = null
             elevation = 0f
             val radius = 14.dp(context).toFloat()
             background = RippleDrawable(
-                ColorStateList.valueOf(if (filled) 0x33FFFFFF else 0x18245D88),
+                ColorStateList.valueOf(if (filled) 0x33FFFFFF else 0x33FC7300),
                 buttonBackground(if (filled) primary else surface, if (filled) primary else border, radius),
                 null,
             )
@@ -153,8 +154,18 @@ internal object UiTheme {
         val horizontal = 10.dp(context)
         val vertical = 5.dp(context)
         setPadding(horizontal, vertical, horizontal, vertical)
-        setTextColor(primary)
+        setTextColor(accent)
         background = shape(surfaceMuted, 100f)
+    }
+
+    fun footer(context: android.content.Context, value: CharSequence): TextView = TextView(context).apply {
+        this.text = value
+        textSize = 10f
+        gravity = android.view.Gravity.CENTER
+        setTextColor(muted)
+        val vertical = 6.dp(context)
+        setPadding(0, vertical, 0, vertical)
+        background = shape(UiTheme.background, 0f, border, 1.dp(context))
     }
 
     fun setBadge(view: TextView, fill: Int, textColor: Int = surface) {

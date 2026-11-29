@@ -105,7 +105,7 @@ def write_mach(path: Path, cpu: int = 0x0100000C) -> None:
 def native_fixture(directory: Path, target: str) -> Path:
     binaries = directory / ("binaries-" + target)
     binaries.mkdir(exist_ok=True)
-    windows = target.endswith("windows-msvc")
+    windows = target.startswith("x86_64-pc-windows-")
     for name in (("dfy.exe", "dfy-relay.exe") if windows else ("dfy", "dfy-relay")):
         path = binaries / name
         if target == "x86_64-unknown-linux-gnu":
@@ -495,6 +495,12 @@ printf 'mock installer' > "$output_dir/dafeiyu-$version-windows-x86_64-setup.exe
     windows_env["PATH"] = str(windows_tools) + os.pathsep + env["PATH"]
     run("bash", PACKAGING / "windows/build-installer.sh", "--binary-dir", windows_bins, "--version", "1.2.3", "--output-dir", windows_output, env=windows_env)
     assert (windows_output / "dafeiyu-1.2.3-windows-x86_64-setup.exe").is_file()
+    gnu_bins = native_fixture(directory, "x86_64-pc-windows-gnu")
+    gnu_output = directory / "windows-gnu-mock-output"
+    run("bash", PACKAGING / "windows/build-installer.sh", "--binary-dir", gnu_bins, "--target", "x86_64-pc-windows-gnu", "--version", "1.2.3", "--output-dir", gnu_output, env=windows_env)
+    assert "Target: x86_64-pc-windows-gnu" in (gnu_output / "BUILD-INFO-windows-x86_64.txt").read_text()
+    result = run("bash", PACKAGING / "windows/build-installer.sh", "--binary-dir", windows_bins, "--target", "x86_64-pc-windows-arm64", "--version", "1.2.3", "--output-dir", directory / "windows-unsupported-target", env=windows_env, ok=False)
+    assert "unsupported Windows target" in result.stderr
     write_pe(windows_bins / "dfy.exe", 0xAA64)
     result = run("bash", PACKAGING / "windows/build-installer.sh", "--binary-dir", windows_bins, "--version", "1.2.3", "--output-dir", directory / "windows-wrong-arch", env=windows_env, ok=False)
     assert "architecture mismatch" in result.stderr

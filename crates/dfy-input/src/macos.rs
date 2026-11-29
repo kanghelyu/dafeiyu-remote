@@ -14,6 +14,7 @@ use crate::event::{
     utf16_units, InputError, InputEvent, InputSink, KeyState, MouseButton, PressedState,
 };
 use crate::macos_keymap::macos_usage_to_keycode;
+use crate::MonitorRect;
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
@@ -135,6 +136,14 @@ impl Drop for EventSourceGuard {
 
 /// 创建 macOS `CGEvent` 输入注入后端。
 pub(crate) fn create_sink() -> Result<Box<dyn InputSink>> {
+    create_sink_bound(None)
+}
+
+pub(crate) fn create_sink_for_monitor(monitor: MonitorRect) -> Result<Box<dyn InputSink>> {
+    create_sink_bound(Some(monitor_rect(monitor)))
+}
+
+fn create_sink_bound(monitor: Option<CGRect>) -> Result<Box<dyn InputSink>> {
     // SAFETY: AXIsProcessTrusted takes no pointers and queries current process TCC status.
     if unsafe { !AXIsProcessTrusted() } {
         return Err(InputError::Unavailable(
@@ -150,6 +159,7 @@ pub(crate) fn create_sink() -> Result<Box<dyn InputSink>> {
         source,
         pressed: PressedState::new(),
         cursor,
+        monitor,
     }))
 }
 
@@ -171,10 +181,14 @@ struct MacInputSink {
     source: EventSourceGuard,
     pressed: PressedState,
     cursor: CGPoint,
+    monitor: Option<CGRect>,
 }
 
 impl MacInputSink {
-    fn main_display_bounds(&self) -> CGRect {
+    fn display_bounds(&self) -> CGRect {
+        if let Some(rect) = self.monitor {
+            return rect;
+        }
         // SAFETY: CGMainDisplayID and CGDisplayBounds have no precondition and return valid bounds.
         let rect = unsafe { CGDisplayBounds(CGMainDisplayID()) };
         if rect.size.width > 0.0 && rect.size.height > 0.0 {
@@ -332,7 +346,7 @@ impl InputSink for MacInputSink {
                 width,
                 height,
             } => {
-                let bounds = self.main_display_bounds();
+                let bounds = self.display_bounds();
                 let (nx, ny) = map_abs_to_rect(*x, *y, *width, *height, bounds);
                 let dx = (nx - self.cursor.x).round() as i64;
                 let dy = (ny - self.cursor.y).round() as i64;
@@ -341,7 +355,7 @@ impl InputSink for MacInputSink {
                 self.post_mouse_move(pos, dx, dy)
             }
             InputEvent::MouseMoveRel { dx, dy } => {
-                let bounds = self.main_display_bounds();
+                let bounds = self.display_bounds();
                 let max_x = bounds.origin.x + (bounds.size.width - 1.0).max(0.0);
                 let max_y = bounds.origin.y + (bounds.size.height - 1.0).max(0.0);
                 let pos = CGPoint {
@@ -439,7 +453,20 @@ fn modifier_flags_from_keys(keys: &[u16]) -> u64 {
     flags
 }
 
-/// 把 `[0..width) × [0..height)` 中的绝对坐标映射到 macOS 主显示器逻辑点矩形。
+fn monitor_rect(monitor: MonitorRect) -> CGRect {
+    CGRect {
+        origin: CGPoint {
+            x: f64::from(monitor.x),
+            y: f64::from(monitor.y),
+        },
+        size: CGSize {
+            width: f64::from(monitor.width),
+            height: f64::from(monitor.height),
+        },
+    }
+}
+
+/// 把 `[0..width) × [0..height)` 中的绝对坐标映射到所选显示器的逻辑点矩形。
 fn map_abs_to_rect(x: u32, y: u32, width: u32, height: u32, rect: CGRect) -> (f64, f64) {
     fn axis(value: u32, extent: u32, origin: f64, span: f64) -> f64 {
         let max_px = extent.saturating_sub(1);
@@ -487,6 +514,40 @@ mod tests {
             (1449.0, 919.0)
         );
         assert_eq!(map_abs_to_rect(100, 100, 1, 1, rect), (10.0, 20.0));
+    }
+
+    #[test]
+    fn maps_secondary_and_negative_origin_displays() {
+        let right = CGRect {
+            origin: CGPoint {
+                x: 1440.0,
+                y: 100.0,
+            },
+            size: CGSize {
+                width: 1920.0,
+                height: 1080.0,
+            },
+        };
+        assert_eq!(map_abs_to_rect(0, 0, 1920, 1080, right), (1440.0, 100.0));
+        assert_eq!(
+            map_abs_to_rect(1919, 1079, 1920, 1080, right),
+            (3359.0, 1179.0)
+        );
+        let left = CGRect {
+            origin: CGPoint { x: -1920.0, y: 0.0 },
+            size: CGSize {
+                width: 1920.0,
+                height: 1080.0,
+            },
+        };
+        assert_eq!(
+            map_abs_to_rect(1919, 1079, 1920, 1080, left),
+            (-1.0, 1079.0)
+        );
+        assert_eq!(
+            map_abs_to_rect(u32::MAX, u32::MAX, 1920, 1080, left),
+            (-1.0, 1079.0)
+        );
     }
 
     #[test]

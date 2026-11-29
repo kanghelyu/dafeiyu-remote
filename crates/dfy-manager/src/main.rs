@@ -28,26 +28,25 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 const APP_TITLE: &str = "大肥鱼远程";
-const MIN_PASSWORD_BYTES: usize = 6;
-const MAX_PASSWORD_BYTES: usize = 1024;
+
 const DEFAULT_PORT: u16 = 21116;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const COLOR_BG: Color32 = Color32::from_rgb(10, 16, 26);
-const COLOR_SIDEBAR: Color32 = Color32::from_rgb(13, 21, 34);
-const COLOR_HEADER: Color32 = Color32::from_rgb(12, 20, 32);
-const COLOR_SURFACE: Color32 = Color32::from_rgb(18, 29, 44);
-const COLOR_SURFACE_RAISED: Color32 = Color32::from_rgb(23, 37, 55);
-const COLOR_BORDER: Color32 = Color32::from_rgb(39, 55, 75);
-const COLOR_TEXT: Color32 = Color32::from_rgb(233, 239, 248);
-const COLOR_MUTED: Color32 = Color32::from_rgb(148, 164, 185);
-const COLOR_FAINT: Color32 = Color32::from_rgb(103, 121, 145);
-const COLOR_ACCENT: Color32 = Color32::from_rgb(94, 224, 183);
-const COLOR_ACCENT_SOFT: Color32 = Color32::from_rgb(24, 57, 52);
-const COLOR_ACCENT_INK: Color32 = Color32::from_rgb(7, 28, 23);
-const COLOR_BLUE: Color32 = Color32::from_rgb(122, 184, 255);
-const COLOR_SUCCESS: Color32 = Color32::from_rgb(99, 214, 157);
+const COLOR_BG: Color32 = Color32::from_rgb(5, 16, 66);
+const COLOR_SIDEBAR: Color32 = Color32::from_rgb(7, 23, 88);
+const COLOR_HEADER: Color32 = Color32::from_rgb(6, 20, 80);
+const COLOR_SURFACE: Color32 = Color32::from_rgb(13, 37, 119);
+const COLOR_SURFACE_RAISED: Color32 = Color32::from_rgb(20, 50, 139);
+const COLOR_BORDER: Color32 = Color32::from_rgb(50, 76, 155);
+const COLOR_TEXT: Color32 = Color32::from_rgb(250, 242, 223);
+const COLOR_MUTED: Color32 = Color32::from_rgb(180, 193, 222);
+const COLOR_FAINT: Color32 = Color32::from_rgb(127, 148, 193);
+const COLOR_ACCENT: Color32 = Color32::from_rgb(252, 115, 0);
+const COLOR_ACCENT_SOFT: Color32 = Color32::from_rgb(78, 43, 23);
+const COLOR_ACCENT_INK: Color32 = Color32::from_rgb(255, 250, 240);
+const COLOR_BLUE: Color32 = Color32::from_rgb(112, 174, 255);
+const COLOR_SUCCESS: Color32 = Color32::from_rgb(121, 247, 179);
 const COLOR_WARNING: Color32 = Color32::from_rgb(242, 189, 104);
 const COLOR_DANGER: Color32 = Color32::from_rgb(255, 130, 124);
 const COLOR_DANGER_SOFT: Color32 = Color32::from_rgb(58, 31, 39);
@@ -100,7 +99,7 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Self::Devices => "设备",
-            Self::Agent => "允许控制",
+            Self::Agent => "被控端",
             Self::Relays => "中继",
             Self::Displays => "虚拟显示",
             Self::Diagnostics => "诊断",
@@ -133,6 +132,8 @@ struct DeviceEntry {
     pub fingerprint: String,
     #[serde(default)]
     pub last_used_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
 
 impl DeviceEntry {
@@ -146,6 +147,7 @@ impl DeviceEntry {
             relay_tag: String::new(),
             fingerprint: String::new(),
             last_used_ms: 0,
+            credential: None,
         }
     }
 }
@@ -200,6 +202,19 @@ impl DeviceBook {
         self.devices.iter_mut().find(|entry| entry.id == id)
     }
 
+    fn matching_connection(
+        &self,
+        addr: &str,
+        use_relay: bool,
+        relay_tag: &str,
+    ) -> Option<&DeviceEntry> {
+        self.devices.iter().find(|entry| {
+            entry.addr == addr
+                && entry.use_relay == use_relay
+                && (!use_relay || entry.relay_tag.eq_ignore_ascii_case(relay_tag))
+        })
+    }
+
     fn upsert(&mut self, entry: DeviceEntry) {
         if let Some(current) = self.devices.iter_mut().find(|item| item.id == entry.id) {
             *current = entry;
@@ -250,6 +265,27 @@ impl DeviceBook {
     }
 }
 
+const DEVICE_SECRET_SERVICE: &str = "remote.dafeiyu.devices";
+
+fn protect_device_password(id: &str, password: &str) -> Result<String> {
+    dfy_secrets::protect(DEVICE_SECRET_SERVICE, id, password.as_bytes())
+        .context("无法使用系统安全存储保存会话口令")
+}
+
+fn load_device_password(entry: &DeviceEntry) -> Result<Zeroizing<String>> {
+    let protected = entry
+        .credential
+        .as_deref()
+        .context("此设备尚未保存会话口令")?;
+    let bytes = Zeroizing::new(
+        dfy_secrets::unprotect(DEVICE_SECRET_SERVICE, &entry.id, protected)
+            .context("无法从系统安全存储读取会话口令；请重新输入并保存")?,
+    );
+    let password = String::from_utf8(bytes.to_vec()).context("系统安全存储中的会话口令格式无效")?;
+    validate_password(&password)?;
+    Ok(Zeroizing::new(password))
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -271,6 +307,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 struct Secret(String);
+
+impl Clone for Secret {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 impl Secret {
     fn new(value: impl Into<String>) -> Self {
@@ -317,6 +359,7 @@ struct ConnectForm {
     fingerprint: String,
     clipboard: bool,
     show_password: bool,
+    remember_password: bool,
 }
 
 impl Default for ConnectForm {
@@ -330,6 +373,7 @@ impl Default for ConnectForm {
             fingerprint: String::new(),
             clipboard: true,
             show_password: false,
+            remember_password: true,
         }
     }
 }
@@ -352,6 +396,7 @@ struct AgentForm {
     relay_tag: String,
     virtual_displays: u32,
     virtual_monitor: u32,
+    virtual_spec: VirtualDisplaySpec,
 }
 
 impl Default for AgentForm {
@@ -368,6 +413,7 @@ impl Default for AgentForm {
             relay_tag: String::new(),
             virtual_displays: 0,
             virtual_monitor: 0,
+            virtual_spec: VirtualDisplaySpec::hd_1080p(),
         }
     }
 }
@@ -381,6 +427,8 @@ struct DeviceForm {
     use_relay: bool,
     relay_tag: String,
     fingerprint: String,
+    password: Secret,
+    remember_password: bool,
 }
 
 impl DeviceForm {
@@ -393,6 +441,8 @@ impl DeviceForm {
             use_relay: entry.use_relay,
             relay_tag: entry.relay_tag.clone(),
             fingerprint: entry.fingerprint.clone(),
+            password: Secret::default(),
+            remember_password: entry.credential.is_some(),
         }
     }
 }
@@ -476,6 +526,27 @@ impl DisplayDraft {
         spec.validate()?;
         Ok(spec)
     }
+
+    fn spec_for_update(
+        &self,
+        current: &VirtualDisplaySpec,
+        dynamic_modes: bool,
+    ) -> Result<VirtualDisplaySpec> {
+        let mut spec = if dynamic_modes {
+            self.spec()?
+        } else {
+            VirtualDisplaySpec::new(
+                self.width.trim().parse().context("宽度必须是整数")?,
+                self.height.trim().parse().context("高度必须是整数")?,
+                current.refresh_hz,
+                current.dpi,
+                &current.name_hint,
+            )
+        };
+        spec.validate()?;
+        spec.name_hint.clone_from(&current.name_hint);
+        Ok(spec)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -492,7 +563,47 @@ enum DisplayAction {
     Destroy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostActionKind {
+    Refresh,
+    Start,
+    Stop,
+    Startup,
+}
+
+struct HostStartOptions {
+    request: AgentRequest,
+    password: Secret,
+    relay_config: PathBuf,
+    relay_id: Option<String>,
+}
+
+enum HostOperation {
+    Refresh,
+    Start(HostStartOptions),
+    Stop,
+    Startup {
+        enabled: bool,
+        options: Option<HostStartOptions>,
+    },
+}
+
+#[derive(Default)]
+struct HostStatusSnapshot {
+    running: bool,
+    startup_registered: bool,
+}
+
+type HostOperationResult = (
+    HostStatusSnapshot,
+    Option<(dfy_lifecycle::HostProfile, Secret)>,
+);
+
 enum ManagerEvent {
+    HostDone {
+        action: HostActionKind,
+        result: Result<HostOperationResult, String>,
+    },
     RelayHealth {
         id: String,
         health: HealthStatus,
@@ -541,6 +652,7 @@ struct ConnectDeviceModal {
     addr: String,
     password: Secret,
     show_password: bool,
+    remember_password: bool,
     focus_requested: bool,
 }
 
@@ -559,7 +671,13 @@ struct ManagerApp {
     store_error: Option<String>,
     book_error: Option<String>,
     dfy_path: PathBuf,
+    host_profile: PathBuf,
+    background_running: bool,
+    startup_enabled: bool,
+    host_busy: bool,
     local_ip: String,
+    local_ipv6: Option<String>,
+    brand_icon: Option<egui::TextureHandle>,
     connect: ConnectForm,
     agent: AgentForm,
     search: String,
@@ -584,13 +702,19 @@ struct ManagerApp {
 
 impl ManagerApp {
     fn new(args: Args) -> Self {
-        let config_path = default_data_path(args.config, "dfy-relay-profiles.toml");
-        let devices_path = default_data_path(args.devices, "dfy-devices.toml");
+        let (config_path, config_error) =
+            prepare_default_data_path(args.config, "dfy-relay-profiles.toml");
+        let (devices_path, devices_error) =
+            prepare_default_data_path(args.devices, "dfy-devices.toml");
+        let data_path_error = config_error.or(devices_error);
         let (store, store_error) = match RelayProfileStore::load(&config_path) {
-            Ok(store) => (store, None),
+            Ok(store) => (store, data_path_error.clone()),
             Err(err) => (
                 RelayProfileStore::new(&config_path),
-                Some(format!("中继配置读取失败：{err}")),
+                Some(match &data_path_error {
+                    Some(error) => format!("{error}\n中继配置读取失败：{err}"),
+                    None => format!("中继配置读取失败：{err}"),
+                }),
             ),
         };
         let (book, book_error) = match DeviceBook::load(&devices_path) {
@@ -600,7 +724,10 @@ impl ManagerApp {
                     path: devices_path,
                     devices: Vec::new(),
                 },
-                Some(format!("设备列表读取失败：{err}")),
+                Some(match &data_path_error {
+                    Some(error) => format!("{error}\n设备列表读取失败：{err}"),
+                    None => format!("设备列表读取失败：{err}"),
+                }),
             ),
         };
         let (display_backend, display_error) = match create_backend() {
@@ -619,7 +746,13 @@ impl ManagerApp {
             store_error,
             book_error,
             dfy_path: resolve_dfy_path(args.dfy),
+            host_profile: config_path.with_file_name("dfy-host.toml"),
+            background_running: false,
+            startup_enabled: false,
+            host_busy: false,
             local_ip: detect_local_lan_ip(),
+            local_ipv6: detect_global_ipv6(),
+            brand_icon: None,
             connect: ConnectForm::default(),
             agent: AgentForm::default(),
             search: String::new(),
@@ -643,6 +776,7 @@ impl ManagerApp {
         };
         app.refresh_diagnostics();
         app.refresh_displays();
+        app.queue_host_operation(HostOperation::Refresh);
         app
     }
 
@@ -674,6 +808,53 @@ impl ManagerApp {
     fn drain_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                ManagerEvent::HostDone { action, result } => {
+                    self.host_busy = false;
+                    match result {
+                        Ok((status, saved_profile)) => {
+                            if let Some((profile, password)) = saved_profile {
+                                let virtual_spec = profile.virtual_spec();
+                                self.agent.host = profile.host;
+                                self.agent.port = profile.port.to_string();
+                                self.agent.password = password;
+                                self.agent.allow_input = profile.allow_input;
+                                self.agent.allow_clipboard = profile.allow_clipboard;
+                                self.agent.audio_out = profile.audio_out;
+                                self.agent.use_relay = profile.use_relay;
+                                self.agent.relay_tag = profile.relay_tag.clone();
+                                self.agent.virtual_displays = profile.virtual_displays;
+                                self.agent.virtual_monitor = profile.virtual_monitor;
+                                self.agent.virtual_spec = virtual_spec;
+                                if profile.use_relay && self.store.get(&profile.relay_id).is_some()
+                                {
+                                    if let Err(err) = self.store.set_active(&profile.relay_id) {
+                                        self.set_status(format!("恢复中继选择失败：{err}"), true);
+                                    }
+                                }
+                            }
+                            self.background_running = status.running;
+                            self.startup_enabled = status.startup_registered;
+                            if action != HostActionKind::Refresh {
+                                self.set_status(
+                                    match action {
+                                        HostActionKind::Start => {
+                                            "被控端已在后台运行；关闭管理端后仍会继续"
+                                        }
+                                        HostActionKind::Stop => {
+                                            "后台被控端已停止；登录自启动设置保持不变"
+                                        }
+                                        HostActionKind::Startup => {
+                                            "已更新登录自启动；仅在当前用户登录后的桌面会话运行"
+                                        }
+                                        HostActionKind::Refresh => "后台状态已刷新",
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => self.set_status(err, true),
+                    }
+                }
                 ManagerEvent::RelayHealth { id, health } => {
                     self.relay_test_failed |= !health.ok;
                     if let Err(err) = self.store.update_health(&id, health.clone()) {
@@ -929,15 +1110,18 @@ impl ManagerApp {
         self.run_display_operation(DisplayAction::Create, spec, None);
     }
 
-    fn update_display(&mut self, id: u32) {
-        let spec = match self.display_draft.spec() {
+    fn update_display(&mut self, display: &VirtualDisplayInfo, dynamic_modes: bool) {
+        let spec = match self
+            .display_draft
+            .spec_for_update(&display.spec, dynamic_modes)
+        {
             Ok(spec) => spec,
             Err(err) => {
                 self.set_status(format!("显示参数无效：{err}"), true);
                 return;
             }
         };
-        self.run_display_operation(DisplayAction::Update, spec, Some(id));
+        self.run_display_operation(DisplayAction::Update, spec, Some(display.id));
     }
 
     fn destroy_display(&mut self, id: u32) {
@@ -1036,7 +1220,7 @@ impl ManagerApp {
         if name.is_empty() {
             bail!("请填写设备名称");
         }
-        let entry = if let Some(id) = &form.id {
+        let mut entry = if let Some(id) = &form.id {
             let mut entry = self.book.get(id).cloned().context("要编辑的设备不存在")?;
             entry.name = name;
             entry.addr = addr;
@@ -1053,6 +1237,18 @@ impl ManagerApp {
             entry.fingerprint = form.fingerprint.trim().into();
             entry
         };
+        let previous_credential = self
+            .book
+            .get(&entry.id)
+            .and_then(|item| item.credential.clone());
+        if !form.remember_password {
+            entry.credential = None;
+        } else if !form.password.get().is_empty() {
+            validate_password(form.password.get())?;
+            entry.credential = Some(protect_device_password(&entry.id, form.password.get())?);
+        } else {
+            entry.credential = previous_credential;
+        }
         if entry.use_relay {
             validate_relay_tag(&entry.relay_tag)?;
         }
@@ -1061,7 +1257,7 @@ impl ManagerApp {
         }
         self.book.upsert(entry);
         self.book.save()?;
-        self.set_status("设备已保存；连接口令不会写入文件", false);
+        self.set_status("设备已保存；口令仅保存在系统安全存储中", false);
         Ok(())
     }
 
@@ -1080,15 +1276,53 @@ impl ManagerApp {
             } else {
                 self.connect.name.trim().to_string()
             },
-            addr,
+            addr: addr.clone(),
             use_relay: self.connect.use_relay,
             relay_tag: self.connect.relay_tag.trim().to_string(),
             fingerprint: self.connect.fingerprint.trim().to_string(),
             clipboard: self.connect.clipboard,
             device_id: None,
         };
-        match self.launch_viewer(request, &password) {
-            Ok(()) => self.connect.password.clear(),
+        match self.launch_viewer(request.clone(), &password) {
+            Ok(()) => {
+                if self.connect.remember_password {
+                    let name = if self.connect.name.trim().is_empty() {
+                        addr.clone()
+                    } else {
+                        self.connect.name.trim().to_string()
+                    };
+                    let relay_tag = self.connect.relay_tag.trim().to_string();
+                    let mut entry = self
+                        .book
+                        .matching_connection(&addr, self.connect.use_relay, &relay_tag)
+                        .cloned()
+                        .unwrap_or_else(|| DeviceEntry::new(name.clone(), addr.clone()));
+                    if !self.connect.name.trim().is_empty() {
+                        entry.name = name;
+                    }
+                    entry.use_relay = self.connect.use_relay;
+                    entry.relay_tag = relay_tag;
+                    entry.fingerprint = self.connect.fingerprint.trim().into();
+                    entry.last_used_ms = now_ms();
+                    let credential = protect_device_password(&entry.id, password.as_str());
+                    if let Err(err) = &credential {
+                        entry.credential = None;
+                        self.set_status(format!("已连接；设备已保存，但口令加密失败：{err}"), true);
+                        self.connect.remember_password = false;
+                    } else {
+                        entry.credential = credential.ok();
+                    }
+                    self.book.upsert(entry);
+                    if let Err(err) = self.book.save() {
+                        self.set_status(format!("已连接，但保存设备失败：{err}"), true);
+                    } else if self.connect.remember_password {
+                        self.set_status("已连接，并保存为可直接重连的设备", false);
+                    }
+                } else {
+                    self.set_status(format!("已打开 {} 的远控窗口", request.label), false);
+                }
+                self.connect.password.clear();
+            }
             Err(err) => self.set_status(err.to_string(), true),
         }
     }
@@ -1098,53 +1332,68 @@ impl ManagerApp {
             self.set_status("设备已不存在，请刷新列表", true);
             return;
         };
-        let password = Zeroizing::new(self.connect.password.get().to_string());
-        if password.is_empty() {
-            self.set_modal(Modal::ConnectDevice(ConnectDeviceModal {
-                device_id: id,
-                name: entry.name,
-                addr: entry.addr,
-                password: Secret::default(),
-                show_password: false,
-                focus_requested: false,
-            }));
+        if entry.credential.is_some() {
+            match load_device_password(&entry) {
+                Ok(password) => {
+                    if let Err(err) = self.connect_saved_with_password(&id, &password, true) {
+                        self.set_status(err.to_string(), true);
+                    }
+                }
+                Err(err) => {
+                    self.set_modal(Modal::ConnectDevice(ConnectDeviceModal {
+                        device_id: id,
+                        name: entry.name,
+                        addr: entry.addr,
+                        password: Secret::default(),
+                        show_password: false,
+                        remember_password: true,
+                        focus_requested: false,
+                    }));
+                    self.set_status(err.to_string(), true);
+                }
+            }
             return;
         }
-        match self.launch_viewer(
-            ViewerRequest {
-                label: entry.name,
-                addr: entry.addr,
-                use_relay: entry.use_relay,
-                relay_tag: entry.relay_tag,
-                fingerprint: entry.fingerprint,
-                clipboard: self.connect.clipboard,
-                device_id: Some(id),
-            },
-            &password,
-        ) {
-            Ok(()) => self.connect.password.clear(),
-            Err(err) => self.set_status(err.to_string(), true),
-        }
+        self.set_modal(Modal::ConnectDevice(ConnectDeviceModal {
+            device_id: id,
+            name: entry.name,
+            addr: entry.addr,
+            password: Secret::default(),
+            show_password: false,
+            remember_password: true,
+            focus_requested: false,
+        }));
     }
 
-    fn connect_saved_with_password(&mut self, device_id: &str, password: &str) -> Result<()> {
-        let entry = self
+    fn connect_saved_with_password(
+        &mut self,
+        device_id: &str,
+        password: &str,
+        remember_password: bool,
+    ) -> Result<()> {
+        let mut entry = self
             .book
             .get(device_id)
             .cloned()
             .context("设备已不存在，请刷新列表")?;
         self.launch_viewer(
             ViewerRequest {
-                label: entry.name,
-                addr: entry.addr,
+                label: entry.name.clone(),
+                addr: entry.addr.clone(),
                 use_relay: entry.use_relay,
-                relay_tag: entry.relay_tag,
-                fingerprint: entry.fingerprint,
+                relay_tag: entry.relay_tag.clone(),
+                fingerprint: entry.fingerprint.clone(),
                 clipboard: self.connect.clipboard,
-                device_id: Some(entry.id),
+                device_id: Some(entry.id.clone()),
             },
             password,
-        )
+        )?;
+        if remember_password && entry.credential.is_none() {
+            entry.credential = Some(protect_device_password(&entry.id, password)?);
+            self.book.upsert(entry);
+            self.book.save()?;
+        }
+        Ok(())
     }
 
     fn launch_viewer(&mut self, request: ViewerRequest, password: &str) -> Result<()> {
@@ -1178,10 +1427,7 @@ impl ManagerApp {
         Ok(())
     }
 
-    fn start_agent(&mut self) -> Result<()> {
-        if self.agent_running() {
-            bail!("被控端已经在本机运行");
-        }
+    fn agent_request(&self) -> Result<AgentRequest> {
         validate_password(self.agent.password.get())?;
         let host = self.agent.host.trim().to_string();
         let port = self.agent.port.trim().parse().context("端口必须是整数")?;
@@ -1191,13 +1437,19 @@ impl ManagerApp {
         if bind.port() == 0 {
             bail!("监听端口不能为 0");
         }
+        if self.agent.virtual_displays > 0
+            && self.agent.virtual_monitor >= self.agent.virtual_displays
+        {
+            bail!("采集虚拟显示索引超出范围");
+        }
+        self.agent.virtual_spec.validate()?;
         if self.agent.use_relay {
             validate_relay_tag(&self.agent.relay_tag)?;
             if self.store.selected().is_none() {
                 bail!("请先添加并选择一台中继服务器");
             }
         }
-        let request = AgentRequest {
+        Ok(AgentRequest {
             host,
             port,
             allow_input: self.agent.allow_input,
@@ -1207,7 +1459,15 @@ impl ManagerApp {
             relay_tag: self.agent.relay_tag.trim().to_string(),
             virtual_displays: self.agent.virtual_displays,
             virtual_monitor: self.agent.virtual_monitor,
-        };
+            virtual_spec: self.agent.virtual_spec.clone(),
+        })
+    }
+
+    fn start_agent(&mut self) -> Result<()> {
+        if self.agent_running() || self.background_running || self.host_busy {
+            bail!("被控端已经在本机运行，或后台操作正在进行");
+        }
+        let request = self.agent_request()?;
         let relay_id = self.store.selected().map(|profile| profile.id.clone());
         let command = agent_command(
             &self.dfy_path,
@@ -1217,8 +1477,43 @@ impl ManagerApp {
         )?;
         let password = Zeroizing::new(self.agent.password.get().to_string());
         self.spawn_dfy(command, &password, ChildKind::Agent, "被控端")?;
-        self.set_status(format!("被控端已启动：{}:{port}", request.host), false);
+        self.set_status(
+            format!("被控端已启动：{}:{}", request.host, request.port),
+            false,
+        );
         Ok(())
+    }
+
+    fn host_start_options(&self) -> Result<HostStartOptions> {
+        Ok(HostStartOptions {
+            request: self.agent_request()?,
+            password: self.agent.password.clone(),
+            relay_config: self.store.path().to_path_buf(),
+            relay_id: self.store.selected().map(|profile| profile.id.clone()),
+        })
+    }
+
+    fn queue_host_operation(&mut self, operation: HostOperation) {
+        if self.host_busy {
+            self.set_status("后台操作正在进行，请稍候", true);
+            return;
+        }
+        let action = match &operation {
+            HostOperation::Refresh => HostActionKind::Refresh,
+            HostOperation::Start(_) => HostActionKind::Start,
+            HostOperation::Stop => HostActionKind::Stop,
+            HostOperation::Startup { .. } => HostActionKind::Startup,
+        };
+        let dfy = self.dfy_path.clone();
+        let profile = self.host_profile.clone();
+        let tx = self.tx.clone();
+        self.host_busy = true;
+        self.set_progress_status("正在处理后台被控端，请稍候");
+        std::thread::spawn(move || {
+            let result =
+                run_host_operation(&dfy, &profile, operation).map_err(|err| format!("{err:#}"));
+            let _ = tx.send(ManagerEvent::HostDone { action, result });
+        });
     }
 
     fn spawn_dfy(
@@ -1346,6 +1641,7 @@ impl Drop for ManagerApp {
     }
 }
 
+#[derive(Clone)]
 struct AgentRequest {
     host: String,
     port: u16,
@@ -1356,6 +1652,7 @@ struct AgentRequest {
     relay_tag: String,
     virtual_displays: u32,
     virtual_monitor: u32,
+    virtual_spec: VirtualDisplaySpec,
 }
 
 fn view_command(
@@ -1386,6 +1683,8 @@ fn view_command(
             .arg(&request.fingerprint);
     }
     if request.use_relay {
+        // 直连优先、失败/劣化时用中继；用户不需要自己判断线路。
+        command.arg("--auto-path");
         command
             .arg("--relay-profile")
             .arg(relay_id.expect("checked above"));
@@ -1429,6 +1728,8 @@ fn agent_command(
             .arg(request.virtual_monitor.to_string());
     }
     if request.use_relay {
+        // 直连优先、失败/劣化时用中继；用户不需要自己判断线路。
+        command.arg("--auto-path");
         command
             .arg("--relay-profile")
             .arg(relay_id.expect("checked above"));
@@ -1436,6 +1737,202 @@ fn agent_command(
         command.arg("--relay-tag").arg(&request.relay_tag);
     }
     Ok(command)
+}
+
+fn push_opt(command: &mut Command, name: &str, value: &str) {
+    command.arg(format!("--{name}={value}"));
+}
+
+fn host_save_command(
+    dfy: &Path,
+    config: &Path,
+    request: &AgentRequest,
+    relay_config: &Path,
+    relay_id: Option<&str>,
+) -> Result<Command> {
+    if request.use_relay {
+        validate_relay_tag(&request.relay_tag)?;
+        if relay_id.is_none() {
+            bail!("没有可用的中继档案");
+        }
+    }
+    let spec = &request.virtual_spec;
+    let mut command = Command::new(dfy);
+    command
+        .arg("host")
+        .arg("--config")
+        .arg(config)
+        .args(["save", "--password-stdin"]);
+    push_opt(&mut command, "host", &request.host);
+    push_opt(&mut command, "port", &request.port.to_string());
+    push_opt(&mut command, "monitor", "0");
+    push_opt(
+        &mut command,
+        "virtual-displays",
+        &request.virtual_displays.to_string(),
+    );
+    push_opt(
+        &mut command,
+        "virtual-monitor",
+        &request.virtual_monitor.to_string(),
+    );
+    push_opt(&mut command, "virtual-width", &spec.width.to_string());
+    push_opt(&mut command, "virtual-height", &spec.height.to_string());
+    push_opt(
+        &mut command,
+        "virtual-refresh-hz",
+        &spec.refresh_hz.to_string(),
+    );
+    push_opt(&mut command, "virtual-dpi", &spec.dpi.to_string());
+    push_opt(&mut command, "virtual-name", &spec.name_hint);
+    push_opt(&mut command, "fps", "60");
+    push_opt(&mut command, "bitrate-kbps", "8000");
+    if request.allow_input {
+        command.arg("--allow-input");
+    }
+    if request.allow_clipboard {
+        command.arg("--allow-clipboard");
+    }
+    if request.audio_out {
+        command.arg("--audio-out");
+    }
+    if request.use_relay {
+        push_opt(
+            &mut command,
+            "relay-profile",
+            relay_id.expect("checked above"),
+        );
+        push_opt(
+            &mut command,
+            "relay-config",
+            relay_config.to_str().context("中继配置路径不是 UTF-8")?,
+        );
+        push_opt(&mut command, "relay-tag", &request.relay_tag);
+    }
+    Ok(command)
+}
+
+fn load_saved_host_profile(config: &Path) -> Result<Option<(dfy_lifecycle::HostProfile, Secret)>> {
+    let profile = match dfy_lifecycle::load_profile(config) {
+        Ok(profile) => profile,
+        Err(error) => match error.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err(error),
+        },
+    };
+    let config = config.canonicalize().context("解析后台配置路径失败")?;
+    let account = hex::encode(blake3::hash(config.to_string_lossy().as_bytes()).as_bytes());
+    let bytes = Zeroizing::new(dfy_secrets::unprotect(
+        "remote.dafeiyu.host",
+        &account,
+        &profile.credential,
+    )?);
+    let password = String::from_utf8(bytes.to_vec()).context("后台会话口令格式无效")?;
+    validate_password(&password)?;
+    Ok(Some((profile, Secret::new(password))))
+}
+
+fn save_host_profile(dfy: &Path, config: &Path, options: &HostStartOptions) -> Result<()> {
+    validate_password(options.password.get())?;
+    let mut command = host_save_command(
+        dfy,
+        config,
+        &options.request,
+        &options.relay_config,
+        options.relay_id.as_deref(),
+    )?;
+    configure_command(&mut command);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("保存后台 Host 配置失败")?;
+    let input = Zeroizing::new(format!("{}\n", options.password.get()));
+    if let Err(err) = child
+        .stdin
+        .take()
+        .context("无法打开口令输入管道")?
+        .write_all(input.as_bytes())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("写入会话口令失败：{err}");
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "保存后台 Host 配置失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn run_host_action(dfy: &Path, config: &Path, action: &[&str]) -> Result<()> {
+    let mut command = Command::new(dfy);
+    command.args(["host", "--config"]).arg(config).args(action);
+    configure_command(&mut command);
+    let output = command.output().context("执行后台 Host 命令失败")?;
+    if !output.status.success() {
+        let detail = if output.stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        } else {
+            String::from_utf8_lossy(&output.stderr).trim().to_string()
+        };
+        bail!("dfy host {} 失败：{detail}", action.join(" "));
+    }
+    Ok(())
+}
+
+fn host_status(dfy: &Path, config: &Path) -> Result<HostStatusSnapshot> {
+    let mut command = Command::new(dfy);
+    command
+        .args(["host", "--config"])
+        .arg(config)
+        .args(["status", "--json"]);
+    configure_command(&mut command);
+    let output = command.output().context("读取后台 Host 状态失败")?;
+    if !output.status.success() {
+        bail!("读取后台 Host 状态失败");
+    }
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(HostStatusSnapshot {
+        running: status["running"].as_bool().unwrap_or(false),
+        startup_registered: status["startup_registered"].as_bool().unwrap_or(false),
+    })
+}
+
+fn run_host_operation(
+    dfy: &Path,
+    config: &Path,
+    operation: HostOperation,
+) -> Result<HostOperationResult> {
+    match operation {
+        HostOperation::Refresh => {
+            let profile = load_saved_host_profile(config)?;
+            Ok((host_status(dfy, config)?, profile))
+        }
+        HostOperation::Start(options) => {
+            save_host_profile(dfy, config, &options)?;
+            run_host_action(dfy, config, &["start"])?;
+            Ok((host_status(dfy, config)?, None))
+        }
+        HostOperation::Stop => {
+            run_host_action(dfy, config, &["stop"])?;
+            Ok((host_status(dfy, config)?, None))
+        }
+        HostOperation::Startup { enabled, options } => {
+            if enabled {
+                let options = options.context("启用登录自启动缺少被控端配置")?;
+                save_host_profile(dfy, config, &options)?;
+                run_host_action(dfy, config, &["stop"])?;
+                run_host_action(dfy, config, &["startup", "enable"])?;
+            } else {
+                run_host_action(dfy, config, &["startup", "disable"])?;
+            }
+            Ok((host_status(dfy, config)?, None))
+        }
+    }
 }
 
 fn configure_command(command: &mut Command) {
@@ -1449,11 +1946,7 @@ fn configure_command(command: &mut Command) {
 }
 
 fn validate_password(password: &str) -> Result<()> {
-    if !(MIN_PASSWORD_BYTES..=MAX_PASSWORD_BYTES).contains(&password.len())
-        || password.trim().is_empty()
-    {
-        bail!("连接密码至少 6 位（不超过 1024 字节），且不能全为空白");
-    }
+    dfy_transport::validate_session_password(password)?;
     Ok(())
 }
 
@@ -1507,10 +2000,30 @@ fn detect_local_lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
-fn display_agent_addr(host: &str, port: &str, lan_ip: &str) -> String {
+fn detect_global_ipv6() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("[::]:0").ok()?;
+    socket.connect("[2001:4860:4860::8888]:80").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    let std::net::IpAddr::V6(ip) = ip else {
+        return None;
+    };
+    // Ipv6Addr::is_unique_local / is_unicast_link_local need Rust 1.84; keep MSRV 1.75.
+    let octets = ip.octets();
+    let unique_local = octets[0] & 0xfe == 0xfc;
+    let link_local = octets[0] == 0xfe && octets[1] & 0xc0 == 0x80;
+    if ip.is_unspecified() || ip.is_loopback() || link_local || unique_local {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+fn display_agent_addr(host: &str, port: &str, lan_ip: &str, global_ipv6: Option<&str>) -> String {
     let trimmed = host.trim();
     if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" {
-        format!("{lan_ip}:{port}")
+        match global_ipv6 {
+            Some(ipv6) => format!("[{ipv6}]:{port}"),
+            None => format!("{lan_ip}:{port}"),
+        }
     } else if trimmed.contains(':') && !trimmed.starts_with('[') {
         format!("[{trimmed}]:{port}")
     } else {
@@ -1642,7 +2155,7 @@ fn random_suffix(length: usize) -> String {
 fn generate_password() -> String {
     const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     let mut rng = rand::thread_rng();
-    (0..6)
+    (0..16)
         .map(|_| char::from(ALPHABET[rng.gen_range(0..ALPHABET.len())]))
         .collect()
 }
@@ -1674,57 +2187,108 @@ fn resolve_dfy_path(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn is_macos_app_bundle_exe(exe: &Path) -> bool {
-    let components: Vec<_> = exe.components().collect();
-    let len = components.len();
-    if len < 4 {
-        return false;
-    }
-    let app_dir = components[len - 4].as_os_str().to_string_lossy();
-    app_dir.ends_with(".app")
-        && components[len - 3].as_os_str() == "Contents"
-        && components[len - 2].as_os_str() == "MacOS"
-}
-
 fn resolve_default_data_path(
     explicit: Option<PathBuf>,
     filename: &str,
-    exe: Option<&Path>,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-    is_macos: bool,
+    data_root: Option<&Path>,
 ) -> PathBuf {
-    if let Some(path) = explicit {
-        return path;
+    explicit.unwrap_or_else(|| {
+        data_root
+            .map(|root| root.join("Dafeiyu Remote").join(filename))
+            .unwrap_or_else(|| PathBuf::from(filename))
+    })
+}
+
+fn manager_data_root(home: Option<PathBuf>) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.map(|dir| dir.join("AppData").join("Local")))
     }
-    if is_macos {
-        let in_bundle = exe.is_some_and(is_macos_app_bundle_exe);
-        let root_cwd = cwd.is_some_and(|dir| dir == Path::new("/"));
-        if in_bundle || root_cwd {
-            if let Some(home_dir) = home {
-                return home_dir
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Dafeiyu Remote")
-                    .join(filename);
-            }
-        }
+    #[cfg(target_os = "macos")]
+    {
+        home.map(|dir| dir.join("Library").join("Application Support"))
     }
-    PathBuf::from(filename)
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| home.map(|dir| dir.join(".config")))
+    }
 }
 
 fn default_data_path(explicit: Option<PathBuf>, filename: &str) -> PathBuf {
-    let exe = std::env::current_exe().ok();
-    let cwd = std::env::current_dir().ok();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    resolve_default_data_path(
-        explicit,
-        filename,
-        exe.as_deref(),
-        cwd.as_deref(),
-        home.as_deref(),
-        cfg!(target_os = "macos"),
-    )
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+    let data_root = manager_data_root(home);
+    resolve_default_data_path(explicit, filename, data_root.as_deref())
+}
+
+fn prepare_default_data_path(
+    explicit: Option<PathBuf>,
+    filename: &str,
+) -> (PathBuf, Option<String>) {
+    let path = default_data_path(explicit.clone(), filename);
+    if explicit.is_none() {
+        if let Err(error) = ensure_data_directory(&path) {
+            return (path, Some(format!("创建配置目录失败：{error}")));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Err(error) = migrate_legacy_file(&cwd.join(filename), &path) {
+                return (path, Some(format!("迁移旧配置失败：{error}")));
+            }
+        }
+    }
+    (path, None)
+}
+
+fn ensure_data_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(parent)?;
+    Ok(())
+}
+
+fn migrate_legacy_file(legacy: &Path, target: &Path) -> io::Result<()> {
+    if target.exists() || !legacy.is_file() {
+        return Ok(());
+    }
+    ensure_data_directory(target)?;
+    let mut source = fs::File::open(legacy)?;
+    let mut destination = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let result = (|| {
+        io::copy(&mut source, &mut destination)?;
+        destination.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            destination.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        io::Result::Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    result
 }
 
 fn filter_cli_args<I, S>(args: I, is_macos: bool) -> Vec<std::ffi::OsString>
@@ -1751,6 +2315,15 @@ impl eframe::App for ManagerApp {
         self.drain_events();
         self.poll_children();
         ctx.request_repaint_after(Duration::from_millis(120));
+        if self.brand_icon.is_none() {
+            let icon = load_icon();
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            self.brand_icon =
+                Some(ctx.load_texture("dfy-brand-icon", image, egui::TextureOptions::LINEAR));
+        }
 
         self.draw_header(ctx);
         self.draw_navigation(ctx);
@@ -1810,12 +2383,20 @@ impl eframe::App for ManagerApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ctx.screen_rect().width() >= 820.0 {
                             ui.label(
-                                RichText::new("本地配置 · 口令不落盘")
+                                RichText::new("本地配置 · 口令由系统安全存储保护")
                                     .small()
                                     .color(COLOR_FAINT),
                             );
                         }
                     });
+                });
+                ui.add_space(2.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("kanghelyu all rights reserved")
+                            .small()
+                            .color(COLOR_FAINT),
+                    );
                 });
             });
         self.draw_modal(ctx);
@@ -1841,7 +2422,7 @@ impl ManagerApp {
                     Stroke::new(1.0_f32, COLOR_BORDER),
                 );
                 ui.horizontal(|ui| {
-                    brand_mark(ui);
+                    brand_mark(ui, self.brand_icon.as_ref());
                     ui.add_space(12.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(APP_TITLE).size(20.0).strong());
@@ -1976,7 +2557,7 @@ impl ManagerApp {
             ui,
             "远程连接",
             "连接设备",
-            "只需输入对方地址和连接密码（不少于 6 位），也可直接粘贴连接码。密码不会保存到磁盘。",
+            "连接一次即可保存设备与口令；下次直接一键重连，也可粘贴“地址 会话口令”。",
         );
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1988,7 +2569,7 @@ impl ManagerApp {
             ui.add_space(14.0);
             let mut submit_connect = false;
             form_grid(ui, "quick-connect", |ui| {
-                grid_label(ui, "对方地址", "connect-addr", |ui, width| {
+                grid_label(ui, "主机地址", "connect-addr", |ui, width| {
                     let response = ui.add_sized(
                         [width, 0.0],
                         egui::TextEdit::singleline(&mut self.connect.addr)
@@ -2010,7 +2591,7 @@ impl ManagerApp {
                         submit_connect = true;
                     }
                 });
-                grid_label(ui, "连接密码", "connect-password", |ui, width| {
+                grid_label(ui, "会话口令", "connect-password", |ui, width| {
                     ui.horizontal(|ui| {
                         let toggle_label = if self.connect.show_password {
                             "隐藏"
@@ -2021,7 +2602,7 @@ impl ManagerApp {
                             [(width - 62.0).max(120.0), 0.0],
                             egui::TextEdit::singleline(self.connect.password.get_mut())
                                 .password(!self.connect.show_password)
-                                .hint_text("不少于 6 位"),
+                                .hint_text("至少 6 个字符"),
                         );
                         if response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter))
@@ -2035,6 +2616,19 @@ impl ManagerApp {
                 });
             });
             ui.add_space(16.0);
+            ui.add_space(10.0);
+            ui.checkbox(
+                &mut self.connect.remember_password,
+                "保存会话口令，下次一键连接",
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "口令由 Windows DPAPI / macOS 钥匙串 / Linux Secret Service 加密保存。",
+                )
+                .small()
+                .color(COLOR_MUTED),
+            );
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_sized([128.0, 38.0], primary_button("连接"))
@@ -2050,6 +2644,8 @@ impl ManagerApp {
                         use_relay: self.connect.use_relay,
                         relay_tag: self.connect.relay_tag.clone(),
                         fingerprint: self.connect.fingerprint.clone(),
+                        password: Secret::new(self.connect.password.get().to_string()),
+                        remember_password: self.connect.remember_password,
                         ..DeviceForm::default()
                     }));
                 }
@@ -2113,7 +2709,11 @@ impl ManagerApp {
         });
 
         ui.add_space(26.0);
-        section_header(ui, "我的设备", "保存常用地址，连接时只需输入口令");
+        section_header(
+            ui,
+            "我的设备",
+            "已保存的设备可直接重连；收藏与最近使用自动排序",
+        );
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2148,7 +2748,7 @@ impl ManagerApp {
                 empty_state(
                     ui,
                     "还没有保存的设备",
-                    "添加常用设备后会固定显示在这里，连接时只需输入口令。",
+                    "添加常用设备后会固定显示在这里，已保存口令的设备可直接一键连接。",
                 );
             } else {
                 empty_state(
@@ -2251,10 +2851,17 @@ impl ManagerApp {
             ui,
             "被控端",
             "允许控制这台电脑",
-            "把下方地址和 6 位连接密码告诉对方，点“开始允许控制”即可等待接入。",
+            "把下方地址和会话口令告诉对方，点“开始允许控制”即可等待接入。",
         );
-        let share_addr = display_agent_addr(&self.agent.host, &self.agent.port, &self.local_ip);
-        let running = self.agent_running();
+        let share_addr = display_agent_addr(
+            &self.agent.host,
+            &self.agent.port,
+            &self.local_ip,
+            self.local_ipv6.as_deref(),
+        );
+        let lan_addr = display_agent_addr(&self.agent.host, &self.agent.port, &self.local_ip, None);
+        let show_lan = share_addr != lan_addr;
+        let running = self.agent_running() || self.background_running;
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if running {
@@ -2264,7 +2871,7 @@ impl ManagerApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new("密码不写入磁盘，不少于 6 位即可")
+                        RichText::new("临时会话不保存口令；后台模式使用系统安全存储加密保存")
                             .small()
                             .color(COLOR_FAINT),
                     );
@@ -2278,7 +2885,14 @@ impl ManagerApp {
                 .inner_margin(Margin::same(14.0))
                 .show(ui, |ui| {
                     form_grid(ui, "agent-share-card", |ui| {
-                        ui.label(RichText::new("本机地址").color(COLOR_MUTED));
+                        ui.label(
+                            RichText::new(if show_lan {
+                                "公网地址（异地可用）"
+                            } else {
+                                "本机地址"
+                            })
+                            .color(COLOR_MUTED),
+                        );
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(&share_addr)
@@ -2289,18 +2903,29 @@ impl ManagerApp {
                             );
                             if ui.button("复制").clicked() {
                                 ui.output_mut(|output| output.copied_text = share_addr.clone());
-                                self.set_status("已复制本机地址", false);
+                                self.set_status("已复制公网地址", false);
                             }
                         });
                         ui.end_row();
-                        grid_label(ui, "连接密码", "agent-password", |ui, width| {
+                        if show_lan {
+                            ui.label(RichText::new("同一局域网").color(COLOR_MUTED));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&lan_addr).monospace().color(COLOR_MUTED));
+                                if ui.button("复制").clicked() {
+                                    ui.output_mut(|output| output.copied_text = lan_addr.clone());
+                                    self.set_status("已复制局域网地址", false);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        grid_label(ui, "会话口令", "agent-password", |ui, width| {
                             ui.horizontal(|ui| {
                                 let reserved = 176.0;
                                 ui.add_enabled(
                                     !running,
                                     egui::TextEdit::singleline(self.agent.password.get_mut())
                                         .password(!self.agent.show_password)
-                                        .hint_text("不少于 6 位")
+                                        .hint_text("至少 6 个字符")
                                         .desired_width((width - reserved).max(120.0)),
                                 );
                                 if ui
@@ -2329,12 +2954,26 @@ impl ManagerApp {
             ui.add_space(16.0);
             ui.horizontal_wrapped(|ui| {
                 if running {
-                    if ui.add(danger_button("停止被控端")).clicked() {
-                        self.stop_agent();
+                    let label = if self.background_running {
+                        "停止后台被控端"
+                    } else {
+                        "停止被控端"
+                    };
+                    if ui
+                        .add_enabled(!self.host_busy, danger_button(label))
+                        .clicked()
+                    {
+                        if self.background_running {
+                            self.stop_agent();
+                            self.queue_host_operation(HostOperation::Stop);
+                        } else {
+                            self.stop_agent();
+                        }
                     }
-                } else if ui
-                    .add_sized([164.0, 38.0], primary_button("开始允许控制"))
-                    .clicked()
+                } else if !self.host_busy
+                    && ui
+                        .add_sized([164.0, 38.0], primary_button("开始允许控制"))
+                        .clicked()
                 {
                     if let Err(err) = self.start_agent() {
                         self.set_status(err.to_string(), true);
@@ -2389,6 +3028,41 @@ impl ManagerApp {
                                 .clamp_range(0..=self.agent.virtual_displays.saturating_sub(1)),
                         );
                         ui.end_row();
+                        ui.label("虚拟显示分辨率");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.agent.virtual_spec.width)
+                                    .clamp_range(320..=8192)
+                                    .prefix("宽 "),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.agent.virtual_spec.height)
+                                    .clamp_range(240..=8192)
+                                    .prefix("高 "),
+                            );
+                        });
+                        ui.end_row();
+                        ui.label("刷新率 / 缩放");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.agent.virtual_spec.refresh_hz)
+                                    .clamp_range(24..=240)
+                                    .suffix(" Hz"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.agent.virtual_spec.dpi)
+                                    .clamp_range(72..=384)
+                                    .suffix(" DPI"),
+                            );
+                        });
+                        ui.end_row();
+                        ui.label("虚拟显示名称");
+                        ui.add_enabled(
+                            self.agent.virtual_displays > 0,
+                            egui::TextEdit::singleline(&mut self.agent.virtual_spec.name_hint)
+                                .desired_width(260.0),
+                        );
+                        ui.end_row();
                     });
                     ui.add_space(12.0);
                     ui.label(RichText::new("本次会话权限").size(15.0).strong());
@@ -2404,6 +3078,83 @@ impl ManagerApp {
                         true,
                     );
                 });
+        });
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("后台运行与自启动").size(17.0).strong());
+                if self.background_running {
+                    status_pill(ui, "后台被控端运行中", StatusPill::Success);
+                } else {
+                    status_pill(ui, "后台未运行", StatusPill::Neutral);
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "关闭管理端后继续接受连接；会话口令仅加密保存在当前用户的系统安全存储中。",
+                )
+                .color(COLOR_MUTED),
+            );
+            ui.add_space(8.0);
+            let mut startup = self.startup_enabled;
+            if ui
+                .add_enabled(
+                    !self.host_busy,
+                    egui::Checkbox::new(&mut startup, "当前用户登录后自动启动被控端"),
+                )
+                .changed()
+            {
+                let options = if startup {
+                    match self.host_start_options() {
+                        Ok(options) => Some(options),
+                        Err(err) => {
+                            self.set_status(err.to_string(), true);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if !startup || options.is_some() {
+                    self.stop_agent();
+                    self.queue_host_operation(HostOperation::Startup {
+                        enabled: startup,
+                        options,
+                    });
+                }
+            }
+            ui.label(
+                RichText::new(
+                    "自启动发生在登录后的桌面会话，不提供登录前、锁屏或 UAC 安全桌面控制。",
+                )
+                .small()
+                .color(COLOR_FAINT),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if self.background_running {
+                    if ui
+                        .add_enabled(!self.host_busy, danger_button("停止后台"))
+                        .clicked()
+                    {
+                        self.stop_agent();
+                        self.queue_host_operation(HostOperation::Stop);
+                    }
+                } else if !self.host_busy && ui.add(primary_button("保存并后台启动")).clicked()
+                {
+                    match self.host_start_options() {
+                        Ok(options) => {
+                            self.stop_agent();
+                            self.queue_host_operation(HostOperation::Start(options));
+                        }
+                        Err(err) => self.set_status(err.to_string(), true),
+                    }
+                }
+                if !self.host_busy && ui.button("刷新状态").clicked() {
+                    self.queue_host_operation(HostOperation::Refresh);
+                }
+            });
         });
     }
 
@@ -2826,10 +3577,12 @@ impl ManagerApp {
             }
         }
         let displays = self.displays.clone();
-        let dynamic = self
+        let capabilities = self
             .display_backend
             .as_ref()
-            .is_some_and(|backend| backend.capabilities() & capability::DYNAMIC_MODES != 0);
+            .map_or(0, |backend| backend.capabilities());
+        let dynamic = capabilities & capability::DYNAMIC_MODES != 0;
+        let resizable = capabilities & (capability::DYNAMIC_MODES | capability::GEOMETRY) != 0;
         for display in displays {
             card(ui, |ui| {
                 let compact = ui.available_width() < 660.0;
@@ -2846,7 +3599,11 @@ impl ManagerApp {
                             status_pill(
                                 ui,
                                 if display.attached {
-                                    "已连接桌面"
+                                    if dfy_vdisplay::platform_name() == "linux" {
+                                        "独立桌面就绪"
+                                    } else {
+                                        "已连接桌面"
+                                    }
                                 } else {
                                     "未连接桌面"
                                 },
@@ -2883,16 +3640,22 @@ impl ManagerApp {
                             }
                             if ui
                                 .add_enabled(
-                                    dynamic && !self.display_busy,
+                                    resizable && !self.display_busy,
                                     egui::Button::new("应用上方参数"),
                                 )
                                 .clicked()
                             {
-                                self.update_display(display.id);
+                                self.update_display(&display, dynamic);
                             }
-                            if !dynamic {
+                            if !resizable {
                                 ui.label(
                                     RichText::new("不支持动态修改").small().color(COLOR_FAINT),
+                                );
+                            } else if !dynamic {
+                                ui.label(
+                                    RichText::new("仅调整分辨率；刷新率/DPI 固定")
+                                        .small()
+                                        .color(COLOR_FAINT),
                                 );
                             }
                         });
@@ -2903,12 +3666,12 @@ impl ManagerApp {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                dynamic && !self.display_busy,
+                                resizable && !self.display_busy,
                                 egui::Button::new("应用上方参数"),
                             )
                             .clicked()
                         {
-                            self.update_display(display.id);
+                            self.update_display(&display, dynamic);
                         }
                         if ui.button("删除").clicked() {
                             self.request_confirmation(
@@ -2917,8 +3680,10 @@ impl ManagerApp {
                                 ConfirmAction::DestroyDisplay(display.id),
                             );
                         }
-                        if !dynamic {
+                        if !resizable {
                             ui.label(RichText::new("不支持动态修改").small().color(COLOR_FAINT));
+                        } else if !dynamic {
+                            ui.label(RichText::new("仅调整分辨率").small().color(COLOR_FAINT));
                         }
                     });
                 }
@@ -3127,8 +3892,10 @@ impl ManagerApp {
                     .frame(modal_frame())
                     .show(ctx, |ui| {
                         ui.label(
-                            RichText::new("保存常用地址与安全选项；会话口令不会写入设备档案。")
-                                .color(COLOR_MUTED),
+                            RichText::new(
+                                "保存常用地址与安全选项；会话口令仅保存在系统安全存储中。",
+                            )
+                            .color(COLOR_MUTED),
                         );
                         ui.add_space(16.0);
                         form_grid(ui, "device-form", |ui| {
@@ -3145,6 +3912,21 @@ impl ManagerApp {
                                         .hint_text("192.168.1.20:21116"),
                                 );
                             });
+                            grid_label(ui, "会话口令", "device-password", |ui, width| {
+                                ui.add_sized(
+                                    [width, 0.0],
+                                    egui::TextEdit::singleline(form.password.get_mut())
+                                        .password(true)
+                                        .hint_text(if form.id.is_some() {
+                                            "留空保留已保存口令"
+                                        } else {
+                                            "至少 6 个字符"
+                                        }),
+                                );
+                            });
+                            ui.label("保存会话口令");
+                            ui.checkbox(&mut form.remember_password, "下次一键连接");
+                            ui.end_row();
                             grid_label(ui, "中继 tag", "device-tag", |ui, width| {
                                 ui.add_enabled(
                                     form.use_relay,
@@ -3233,6 +4015,7 @@ impl ManagerApp {
                                 state.show_password = !state.show_password;
                             }
                         });
+                        ui.checkbox(&mut state.remember_password, "保存会话口令，下次一键连接");
                         if let Some(error) = &self.modal_error {
                             ui.add_space(12.0);
                             error_banner(ui, "无法连接", error);
@@ -3246,7 +4029,11 @@ impl ManagerApp {
                             }
                             if ui.add(primary_button("连接")).clicked() || submit {
                                 let pw = Zeroizing::new(state.password.get().to_string());
-                                match self.connect_saved_with_password(&state.device_id, &pw) {
+                                match self.connect_saved_with_password(
+                                    &state.device_id,
+                                    &pw,
+                                    state.remember_password,
+                                ) {
                                     Ok(()) => keep_open = false,
                                     Err(err) => self.set_status(err.to_string(), true),
                                 }
@@ -3612,6 +4399,9 @@ fn device_summary(ui: &mut egui::Ui, entry: &DeviceEntry) {
             if !entry.fingerprint.is_empty() {
                 status_pill(ui, "已固定指纹", StatusPill::Success);
             }
+            if entry.credential.is_some() {
+                status_pill(ui, "一键连接", StatusPill::Success);
+            }
         });
         ui.label(
             RichText::new(&entry.addr)
@@ -3654,29 +4444,19 @@ fn icon_badge(ui: &mut egui::Ui, text: &str, foreground: Color32, fill: Color32)
     );
 }
 
-fn brand_mark(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::hover());
-    let painter = ui.painter();
-    let center = rect.center();
-    let body = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + 2.0, rect.top() + 6.0),
-        Vec2::new(27.0, 26.0),
-    );
-    painter.rect_filled(body, Rounding::same(13.0), COLOR_ACCENT);
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            egui::pos2(rect.right() - 9.0, center.y - 8.0),
-            egui::pos2(rect.right(), center.y),
-            egui::pos2(rect.right() - 9.0, center.y + 8.0),
-        ],
-        COLOR_ACCENT,
-        Stroke::NONE,
-    ));
-    painter.circle_filled(
-        egui::pos2(rect.left() + 12.0, center.y - 2.0),
-        2.2,
-        COLOR_ACCENT_INK,
-    );
+fn brand_mark(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter()
+            .circle_filled(rect.center(), rect.width() / 2.0, COLOR_ACCENT);
+    }
 }
 
 fn navigation_metrics(window_width: f32) -> (f32, bool) {
@@ -3935,6 +4715,133 @@ mod tests {
     }
 
     #[test]
+    fn connection_matching_preserves_device_identity_across_reconnects() {
+        let path = temp_file("reconnect-devices.toml");
+        let mut book = DeviceBook::load(&path).unwrap();
+        let original = DeviceEntry::new("我的电脑".into(), "192.168.1.20:21116".into());
+        let id = original.id.clone();
+        book.upsert(original);
+
+        let matched = book
+            .matching_connection("192.168.1.20:21116", false, "")
+            .unwrap();
+        assert_eq!(matched.id, id);
+        assert!(book
+            .matching_connection("192.168.1.21:21116", false, "")
+            .is_none());
+        assert!(book
+            .matching_connection("192.168.1.20:21116", true, &"00".repeat(16))
+            .is_none());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn device_book_persists_only_opaque_credential_handles() {
+        let path = temp_file("credential-devices.toml");
+        let mut book = DeviceBook::load(&path).unwrap();
+        let mut entry = DeviceEntry::new("安全设备".into(), "127.0.0.1:21116".into());
+        entry.credential = Some("opaque-system-secret-handle".into());
+        book.upsert(entry);
+        book.save().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("opaque-system-secret-handle"));
+        assert!(!text.contains("password"));
+        assert!(!text.contains("会话口令"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn background_save_command_forwards_settings_without_exposing_password() {
+        let request = AgentRequest {
+            host: "192.168.1.20".into(),
+            port: 32116,
+            allow_input: true,
+            allow_clipboard: true,
+            audio_out: false,
+            use_relay: true,
+            relay_tag: "00112233445566778899aabbccddeeff".into(),
+            virtual_displays: 1,
+            virtual_monitor: 2,
+            virtual_spec: VirtualDisplaySpec::new(2560, 1440, 75, 120, "-screen"),
+        };
+        let command = host_save_command(
+            Path::new("dfy.exe"),
+            Path::new("profiles with spaces/dfy-host.toml"),
+            &request,
+            Path::new("relay profiles/relay.toml"),
+            Some("-relay"),
+        )
+        .unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "--host=192.168.1.20",
+            "--port=32116",
+            "--virtual-displays=1",
+            "--virtual-monitor=2",
+            "--virtual-width=2560",
+            "--virtual-height=1440",
+            "--virtual-refresh-hz=75",
+            "--virtual-dpi=120",
+            "--virtual-name=-screen",
+            "--relay-profile=-relay",
+            "--relay-tag=00112233445566778899aabbccddeeff",
+        ] {
+            assert!(
+                args.iter().any(|arg| arg == expected),
+                "missing {expected}: {args:?}"
+            );
+        }
+        assert!(!args.iter().any(|arg| arg.contains("test-only-password")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manager_restores_background_password_from_encrypted_profile() {
+        let path = temp_file("background-host.toml");
+        let mut profile = dfy_lifecycle::HostProfile::default();
+        fs::write(&path, b"").unwrap();
+        let account = hex::encode(
+            blake3::hash(path.canonicalize().unwrap().to_string_lossy().as_bytes()).as_bytes(),
+        );
+        profile.credential =
+            dfy_secrets::protect("remote.dafeiyu.host", &account, b"restored-only-7K2m").unwrap();
+        dfy_lifecycle::save_profile(&path, &profile).unwrap();
+        let (_, password) = load_saved_host_profile(&path).unwrap().unwrap();
+        assert_eq!(password.get(), "restored-only-7K2m");
+        let _ = fs::remove_file(path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_device_password_roundtrips_through_dpapi_without_plaintext() {
+        let path = temp_file("dpapi-devices.toml");
+        let mut book = DeviceBook::load(&path).unwrap();
+        let mut entry = DeviceEntry::new("本机设备".into(), "127.0.0.1:21116".into());
+        let password = "test-only-9K7m2Q";
+        entry.credential = Some(protect_device_password(&entry.id, password).unwrap());
+        let protected = entry.credential.clone().unwrap();
+        book.upsert(entry.clone());
+        book.save().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(password));
+        let loaded = DeviceBook::load(&path).unwrap();
+        let restored = loaded.get(&entry.id).unwrap();
+        assert_eq!(load_device_password(restored).unwrap().as_str(), password);
+
+        let mut tampered = protected;
+        let first = tampered.as_bytes()[0];
+        tampered.replace_range(..1, if first == b'0' { "1" } else { "0" });
+        let mut tampered_entry = restored.clone();
+        tampered_entry.credential = Some(tampered);
+        assert!(load_device_password(&tampered_entry).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn corrupted_device_book_is_not_silently_accepted() {
         let path = temp_file("broken.toml");
         fs::write(&path, "not = [valid").unwrap();
@@ -3946,10 +4853,12 @@ mod tests {
     fn password_validation_matches_cli_contract() {
         assert!(validate_password("123456").is_ok());
         assert!(validate_password("12345").is_err());
+        assert!(validate_password("😀😀😀").is_err());
+        assert!(validate_password("éééééé").is_ok());
         assert!(validate_password("      ").is_err());
         assert!(validate_password(&"x".repeat(1025)).is_err());
         let password = generate_password();
-        assert_eq!(password.len(), 6);
+        assert!(password.len() >= 16);
         assert!(validate_password(&password).is_ok());
     }
 
@@ -3978,8 +4887,12 @@ mod tests {
         );
         assert_eq!(parse_connect_snippet("192.168.1.20:21116"), None);
         assert_eq!(
-            display_agent_addr("0.0.0.0", "21116", "192.168.1.20"),
+            display_agent_addr("0.0.0.0", "21116", "192.168.1.20", None),
             "192.168.1.20:21116"
+        );
+        assert_eq!(
+            display_agent_addr("0.0.0.0", "21116", "192.168.1.20", Some("2001:db8::20")),
+            "[2001:db8::20]:21116"
         );
     }
 
@@ -4030,6 +4943,7 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| pair == ["--relay-profile", "office"]));
+        assert!(args.iter().any(|arg| arg == "--auto-path"));
         assert!(!args.iter().any(|arg| arg == "--relay-key"));
     }
 
@@ -4061,68 +4975,116 @@ mod tests {
     }
 
     #[test]
-    fn macos_bundle_uses_application_support_default_paths() {
-        let home = Path::new("/Users/tester");
-        let bundle_exe = Path::new("/Applications/Dafeiyu Remote.app/Contents/MacOS/dfy-manager");
-        let expected = PathBuf::from(
-            "/Users/tester/Library/Application Support/Dafeiyu Remote/dfy-devices.toml",
-        );
+    fn geometry_only_update_preserves_refresh_dpi_and_name() {
+        let draft = DisplayDraft {
+            refresh: "ignored".into(),
+            dpi: String::new(),
+            name: String::new(),
+            ..DisplayDraft::default()
+        };
+        let current = VirtualDisplaySpec::new(1280, 720, 75, 120, "existing-desktop");
+        let geometry_only = draft.spec_for_update(&current, false).unwrap();
+        assert_eq!((geometry_only.width, geometry_only.height), (1920, 1080));
+        assert_eq!(geometry_only.refresh_hz, 75);
+        assert_eq!(geometry_only.dpi, 120);
+        assert_eq!(geometry_only.name_hint, "existing-desktop");
 
-        assert_eq!(
-            resolve_default_data_path(
-                None,
-                "dfy-devices.toml",
-                Some(bundle_exe),
-                Some(Path::new("/tmp")),
-                Some(home),
-                true,
+        let dynamic = DisplayDraft::default()
+            .spec_for_update(&current, true)
+            .unwrap();
+        assert_eq!(dynamic.refresh_hz, 60);
+        assert_eq!(dynamic.dpi, 96);
+        assert_eq!(dynamic.name_hint, "existing-desktop");
+    }
+
+    #[test]
+    fn default_data_paths_use_a_stable_per_user_directory() {
+        let windows_root = Path::new("C:/Users/tester/AppData/Local");
+        let macos_root = Path::new("/Users/tester/Library/Application Support");
+        let linux_root = Path::new("/home/tester/.config");
+
+        for (root, expected) in [
+            (
+                windows_root,
+                Path::new("C:/Users/tester/AppData/Local/Dafeiyu Remote/dfy-devices.toml"),
             ),
-            expected
-        );
-        assert_eq!(
-            resolve_default_data_path(
-                None,
-                "dfy-devices.toml",
-                Some(Path::new("/usr/local/bin/dfy-manager")),
-                Some(Path::new("/")),
-                Some(home),
-                true,
+            (
+                macos_root,
+                Path::new(
+                    "/Users/tester/Library/Application Support/Dafeiyu Remote/dfy-devices.toml",
+                ),
             ),
-            expected
-        );
+            (
+                linux_root,
+                Path::new("/home/tester/.config/Dafeiyu Remote/dfy-devices.toml"),
+            ),
+        ] {
+            assert_eq!(
+                resolve_default_data_path(None, "dfy-devices.toml", Some(root)),
+                PathBuf::from(expected)
+            );
+        }
         assert_eq!(
             resolve_default_data_path(
                 Some(PathBuf::from("custom.toml")),
                 "dfy-devices.toml",
-                Some(bundle_exe),
-                Some(Path::new("/")),
-                Some(home),
-                true,
+                Some(windows_root),
             ),
             PathBuf::from("custom.toml")
         );
         assert_eq!(
-            resolve_default_data_path(
-                None,
-                "dfy-devices.toml",
-                Some(Path::new("/usr/local/bin/dfy-manager")),
-                Some(Path::new("/Users/tester/work")),
-                Some(home),
-                true,
-            ),
+            resolve_default_data_path(None, "dfy-devices.toml", None),
             PathBuf::from("dfy-devices.toml")
         );
-        assert_eq!(
-            resolve_default_data_path(
-                None,
-                "dfy-devices.toml",
-                Some(bundle_exe),
-                Some(Path::new("/")),
-                Some(home),
-                false,
-            ),
-            PathBuf::from("dfy-devices.toml")
-        );
+    }
+
+    #[test]
+    fn default_data_directory_is_created_without_legacy_file() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dfy-manager-data-root-{}-{nonce}",
+            std::process::id()
+        ));
+        let target = root.join("Dafeiyu Remote/dfy-devices.toml");
+
+        ensure_data_directory(&target).unwrap();
+        assert!(target.parent().unwrap().is_dir());
+        assert!(!target.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_data_migration_preserves_the_existing_target() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dfy-manager-migrate-{}-{nonce}",
+            std::process::id()
+        ));
+        let legacy = root.join("legacy/dfy-devices.toml");
+        let target = root.join("user/Dafeiyu Remote/dfy-devices.toml");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, b"version = 1\n").unwrap();
+
+        migrate_legacy_file(&legacy, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"version = 1\n");
+        fs::write(&target, b"version = 2\n").unwrap();
+        migrate_legacy_file(&legacy, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"version = 2\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

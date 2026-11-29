@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
+#[cfg(any(windows, target_os = "macos"))]
+use dfy_input::MonitorRect;
 use dfy_input::{InputEvent, InputSink, KeyState, MouseButton};
 use dfy_proto::envelope;
 use dfy_proto::{
@@ -164,11 +166,11 @@ impl InjectHandler {
         Ok(Self::from_sink(Some(sink)))
     }
 
-    /// Creates an input handler bound to one explicit Linux X11 virtual display.
-    #[cfg(target_os = "linux")]
-    pub fn on_display(display: &str) -> Result<Self> {
+    /// Creates an input handler bound to a captured Windows/macOS monitor.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn on_monitor(monitor: MonitorRect) -> Result<Self> {
         let sink =
-            dfy_input::create_sink_on_display(display).context("创建虚拟显示输入注入后端失败")?;
+            dfy_input::create_sink_for_monitor(monitor).context("创建显示器输入注入后端失败")?;
         Ok(Self::from_sink(Some(sink)))
     }
 
@@ -266,6 +268,11 @@ impl InjectHandler {
 
     /// 注入一个本地事件（带统计与错误吞掉：注入失败不该中断串流会话）。
     pub fn inject(&self, ev: &InputEvent) {
+        if !dfy_capture::interactive_session_available() {
+            self.release();
+            self.inner.failed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if !self.note_state_change(ev) {
             return;
         }

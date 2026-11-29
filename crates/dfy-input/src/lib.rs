@@ -94,10 +94,53 @@ pub use keymap::{HidEntry, HidKeymap, EXTENDED_PREFIX, PAUSE_SCANCODE};
 pub use macos_keymap::{macos_keycode_to_usage, macos_usage_to_keycode};
 pub use shortcut::{decide_shortcut, ShortcutContext, ShortcutDecision, ShortcutTable};
 
+/// Captured monitor rectangle in desktop coordinates (pixels on Windows, points on macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MonitorRect {
+    /// Constructs a valid, non-empty rectangle for desktop-coordinate input mapping.
+    pub fn new(x: i32, y: i32, width: u32, height: u32) -> anyhow::Result<Self> {
+        anyhow::ensure!(width > 0 && height > 0, "采集显示器尺寸必须大于 0");
+        Ok(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// Converts physical-pixel dimensions to logical points using 96 DPI as the reference.
+    pub fn from_physical(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(width > 0 && height > 0, "采集显示器物理尺寸必须大于 0");
+        let dpi = u64::from(dpi.max(1));
+        let width = (u64::from(width) * 96 + dpi / 2) / dpi;
+        let height = (u64::from(height) * 96 + dpi / 2) / dpi;
+        Self::new(x, y, width.max(1) as u32, height.max(1) as u32)
+    }
+}
+
 /// 创建 Windows `SendInput` 输入注入后端。
 #[cfg(windows)]
 pub fn create_sink() -> anyhow::Result<Box<dyn InputSink>> {
     win::create_sink()
+}
+
+/// Creates a Windows input sink whose absolute mouse coordinates stay inside one monitor.
+#[cfg(windows)]
+pub fn create_sink_for_monitor(monitor: MonitorRect) -> anyhow::Result<Box<dyn InputSink>> {
+    win::create_sink_for_monitor(monitor)
 }
 
 /// 创建 Linux X11/XTest 输入注入后端。
@@ -116,6 +159,12 @@ pub fn create_sink() -> anyhow::Result<Box<dyn InputSink>> {
     macos::create_sink()
 }
 
+/// Creates a macOS input sink bound to a captured display's logical-point rectangle.
+#[cfg(target_os = "macos")]
+pub fn create_sink_for_monitor(monitor: MonitorRect) -> anyhow::Result<Box<dyn InputSink>> {
+    macos::create_sink_for_monitor(monitor)
+}
+
 /// Creates an X11 input sink on an explicitly selected managed display.
 ///
 /// Unlike [`create_sink`], this does not require the process-wide desktop environment and
@@ -129,4 +178,30 @@ pub fn create_sink_on_display(display: &str) -> anyhow::Result<Box<dyn InputSink
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn create_sink() -> anyhow::Result<Box<dyn InputSink>> {
     unsupported::create_sink()
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::MonitorRect;
+
+    #[test]
+    fn converts_retina_dimensions_to_logical_points() {
+        assert_eq!(
+            MonitorRect::from_physical(1440, 100, 3840, 2160, 192).unwrap(),
+            MonitorRect::new(1440, 100, 1920, 1080).unwrap()
+        );
+        assert_eq!(
+            MonitorRect::from_physical(-1920, 0, 2940, 1912, 192).unwrap(),
+            MonitorRect::new(-1920, 0, 1470, 956).unwrap()
+        );
+    }
+
+    #[test]
+    fn logical_dimensions_are_non_empty_and_reject_invalid_pixels() {
+        assert_eq!(
+            MonitorRect::from_physical(0, 0, 1, 1, 0).unwrap(),
+            MonitorRect::new(0, 0, 96, 96).unwrap()
+        );
+        assert!(MonitorRect::from_physical(0, 0, 0, 1080, 192).is_err());
+    }
 }

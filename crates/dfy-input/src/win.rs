@@ -13,8 +13,8 @@
 //!   虚拟显示器（如 UU/IDD 扩出来的屏）也在同一坐标系内正确落点。
 //! - 一次 `InputEvent` 对应的多条底层事件（如文本、双轴滚轮）合并为一次
 //!   `SendInput` 调用，减少注入延迟。
-//! - [`InputSink::release_all`] 与 `Drop` 都会补发所有按下键/鼠标键的 Up 事件，
-//!   防止会话异常断开后远端卡键。
+//! - [`InputSink::release_all`] 与 `Drop` 都会清理所有按下键/鼠标键；交互桌面可用时
+//!   补发 Up 事件，锁定/UAC 桌面不可用时只清理本地状态，防止会话异常断开后卡键。
 
 #![allow(unsafe_code)]
 
@@ -23,6 +23,7 @@ use crate::event::{
 };
 use crate::keymap::{HidKeymap, EXTENDED_PREFIX, PAUSE_SCANCODE};
 use crate::normalize::normalize_abs;
+use crate::MonitorRect;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -65,12 +66,16 @@ impl DesktopRect {
 /// Windows 注入后端。
 pub(crate) struct WindowsSink {
     desktop: DesktopRect,
+    monitor: Option<MonitorRect>,
     pressed: PressedState,
 }
 
 impl WindowsSink {
     fn new() -> Self {
-        let desktop = DesktopRect::query();
+        Self::with_monitor(DesktopRect::query(), None)
+    }
+
+    fn with_monitor(desktop: DesktopRect, monitor: Option<MonitorRect>) -> Self {
         // SAFETY: GetForegroundWindow 只读取当前前台窗口句柄，无参数、无副作用。
         let foreground = unsafe { GetForegroundWindow() };
         // MVP 只记录前台信息：若被注入目标是以管理员权限运行的进程，
@@ -85,6 +90,7 @@ impl WindowsSink {
         );
         Self {
             desktop,
+            monitor,
             pressed: PressedState::new(),
         }
     }
@@ -152,10 +158,15 @@ impl WindowsSink {
                 height,
             } => {
                 let (w, h) = self.frame_extent(*width, *height);
-                let (nx, ny) = normalize_abs(*x, *y, w, h);
+                let (nx, ny) = if let Some(monitor) = self.monitor {
+                    map_monitor_abs(self.desktop, monitor, *x, *y, w, h)
+                } else {
+                    let (x, y) = normalize_abs(*x, *y, w, h);
+                    (x as u32, y as u32)
+                };
                 Ok(vec![mouse_input(
-                    nx,
-                    ny,
+                    nx as i32,
+                    ny as i32,
                     0,
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 )])
@@ -199,6 +210,13 @@ impl WindowsSink {
 
 impl InputSink for WindowsSink {
     fn inject(&mut self, ev: &InputEvent) -> anyhow::Result<()> {
+        if !dfy_capture::interactive_session_available() {
+            self.release_all();
+            return Err(InputError::UnsupportedSession(
+                "Windows 输入桌面不可用（可能已锁定或正在显示 UAC）".into(),
+            )
+            .into());
+        }
         let inputs = self.build_inputs(ev)?;
         if inputs.is_empty() {
             // 未知 Usage 等情形：忽略但不记录按下状态，避免 release_all 再次失败。
@@ -210,6 +228,11 @@ impl InputSink for WindowsSink {
     }
 
     fn release_all(&mut self) {
+        if !dfy_capture::interactive_session_available() {
+            let count = self.pressed.release_events().len();
+            debug!(count, "输入桌面不可用，清理按下状态而不发送事件");
+            return;
+        }
         let releases = self.pressed.release_events();
         if releases.is_empty() {
             return;
@@ -239,6 +262,13 @@ impl Drop for WindowsSink {
 /// 创建 Windows 注入后端。
 pub(crate) fn create_sink() -> anyhow::Result<Box<dyn InputSink>> {
     Ok(Box::new(WindowsSink::new()))
+}
+
+pub(crate) fn create_sink_for_monitor(monitor: MonitorRect) -> anyhow::Result<Box<dyn InputSink>> {
+    Ok(Box::new(WindowsSink::with_monitor(
+        DesktopRect::query(),
+        Some(monitor),
+    )))
 }
 
 /// 把 HID Usage 转成 `INPUT` 序列。未知 Usage 返回空数组（调用方视为忽略）。
@@ -307,6 +337,49 @@ fn keyboard_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
+fn map_monitor_abs(
+    desktop: DesktopRect,
+    monitor: MonitorRect,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> (u32, u32) {
+    fn axis(
+        value: u32,
+        frame_extent: u32,
+        origin: i32,
+        span: u32,
+        desktop_origin: i32,
+        desktop_span: i32,
+    ) -> u32 {
+        let frame_max = frame_extent.saturating_sub(1);
+        let offset = if frame_max == 0 || span <= 1 {
+            0
+        } else {
+            i64::from(value.min(frame_max)) * i64::from(span - 1) / i64::from(frame_max)
+        };
+        let position = i64::from(origin) + offset - i64::from(desktop_origin);
+        let position = position.clamp(0, i64::from(desktop_span.saturating_sub(1)));
+        if desktop_span <= 1 {
+            32_767
+        } else {
+            (position * 65_535 / i64::from(desktop_span - 1)) as u32
+        }
+    }
+    (
+        axis(x, width, monitor.x, monitor.width, desktop.x, desktop.width),
+        axis(
+            y,
+            height,
+            monitor.y,
+            monitor.height,
+            desktop.y,
+            desktop.height,
+        ),
+    )
+}
+
 fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
@@ -338,4 +411,73 @@ fn send_inputs(inputs: &[INPUT]) -> anyhow::Result<()> {
         last_error.0
     ))
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_input_maps_into_selected_monitor_and_desktop_origin() {
+        let desktop = DesktopRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 1080,
+        };
+        let right = MonitorRect::new(1920, 0, 1920, 1080).unwrap();
+        assert_eq!(
+            map_monitor_abs(desktop, right, 0, 0, 1920, 1080),
+            (32_776, 0)
+        );
+        assert_eq!(
+            map_monitor_abs(desktop, right, 1919, 1079, 1920, 1080),
+            (65_535, 65_535)
+        );
+        assert_eq!(
+            map_monitor_abs(desktop, right, 960, 540, 1920, 1080),
+            (49_164, 32_797)
+        );
+
+        let desktop = DesktopRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let bottom = MonitorRect::new(0, 1080, 1920, 1080).unwrap();
+        assert_eq!(
+            map_monitor_abs(desktop, bottom, 0, 0, 1920, 1080),
+            (0, 32_782)
+        );
+        assert_eq!(
+            map_monitor_abs(desktop, bottom, 1919, 1079, 1920, 1080),
+            (32_758, 65_535)
+        );
+    }
+
+    #[test]
+    fn absolute_input_handles_negative_origins_and_changed_frame_sizes() {
+        let desktop = DesktopRect {
+            x: -1920,
+            y: 0,
+            width: 3840,
+            height: 1080,
+        };
+        let left = MonitorRect::new(-1920, 0, 1920, 1080).unwrap();
+        assert_eq!(map_monitor_abs(desktop, left, 0, 0, 1920, 1080), (0, 0));
+        assert_eq!(
+            map_monitor_abs(desktop, left, 1919, 1079, 1920, 1080),
+            (32_758, 65_535)
+        );
+        let scaled = MonitorRect::new(0, 0, 1280, 720).unwrap();
+        assert_eq!(
+            map_monitor_abs(desktop, scaled, 319, 359, 640, 360),
+            (43_667, 43_669)
+        );
+        assert_eq!(
+            map_monitor_abs(desktop, scaled, u32::MAX, u32::MAX, 640, 360),
+            (54_609, 43_669)
+        );
+    }
 }

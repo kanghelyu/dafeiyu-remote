@@ -40,7 +40,7 @@ pub struct ControllerSettings {
     pub host: String,
     pub port: u16,
     pub password: Zeroizing<String>,
-    pub fingerprint: [u8; 32],
+    pub fingerprint: Option<[u8; 32]>,
 }
 
 impl ControllerSettings {
@@ -51,17 +51,18 @@ impl ControllerSettings {
             "主机地址无效"
         );
         anyhow::ensure!(port != 0, "端口必须在 1–65535 之间");
-        anyhow::ensure!(
-            (6..=1024).contains(&password.len()) && !password.trim().is_empty(),
-            "会话口令至少 6 位（6–1024 字节），且不能全为空白"
-        );
-        anyhow::ensure!(
-            fingerprint
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '-' | ' ' | '\t' | '\r' | '\n')),
-            "证书指纹只能包含十六进制字符和分隔符"
-        );
-        let fingerprint = parse_fingerprint_hex(fingerprint)?;
+        dfy_transport::validate_session_password(&password)?;
+        let fingerprint =
+            if fingerprint.trim().is_empty() {
+                None
+            } else {
+                anyhow::ensure!(
+                    fingerprint.chars().all(|c| c.is_ascii_hexdigit()
+                        || matches!(c, ':' | '-' | ' ' | '\t' | '\r' | '\n')),
+                    "证书指纹只能包含十六进制字符和分隔符"
+                );
+                Some(parse_fingerprint_hex(fingerprint)?)
+            };
         Ok(Self {
             host,
             port,
@@ -71,11 +72,9 @@ impl ControllerSettings {
     }
 
     /// Strict fingerprint text used for display, never a trust-on-first-use value.
-    pub fn fingerprint_hex(&self) -> String {
+    pub fn fingerprint_hex(&self) -> Option<String> {
         self.fingerprint
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+            .map(|fingerprint| fingerprint.iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
@@ -387,25 +386,41 @@ async fn resolve(settings: &ControllerSettings) -> Result<SocketAddr> {
     if let Some(ip) = literal {
         return Ok(SocketAddr::new(ip, settings.port));
     }
-    let mut addresses = tokio::net::lookup_host((settings.host.as_str(), settings.port))
-        .await
-        .context("解析主机地址失败")?;
-    addresses.next().context("主机地址没有解析结果")
+    let addresses: Vec<SocketAddr> =
+        tokio::net::lookup_host((settings.host.as_str(), settings.port))
+            .await
+            .context("解析主机地址失败")?
+            .collect();
+    addresses
+        .iter()
+        .copied()
+        .find(|addr| {
+            addr.is_ipv6()
+                && !addr.ip().is_loopback()
+                && !matches!(addr.ip(), IpAddr::V6(v6) if {
+                    let octets = v6.octets();
+                    octets[0] == 0xfe && octets[1] & 0xc0 == 0x80
+                })
+        })
+        .or_else(|| addresses.first().copied())
+        .context("主机地址没有解析结果")
 }
 
 async fn connect_session(
     settings: &ControllerSettings,
 ) -> Result<(quinn::Endpoint, Connection, CtrlChannel, dfy_proto::Welcome)> {
     let address = resolve(settings).await?;
-    let tls = client_tls(Some(settings.fingerprint))?;
+    let tls = client_tls(settings.fingerprint)?;
     let (endpoint, conn) = connect(address, tls.clone()).await?;
     let observed = tls.observed_hex().context("TLS 未提供证书指纹")?;
-    anyhow::ensure!(
-        observed == settings.fingerprint_hex(),
-        "证书指纹不匹配：期望 {}，实际 {}",
-        settings.fingerprint_hex(),
-        observed
-    );
+    if let Some(expected) = settings.fingerprint_hex() {
+        anyhow::ensure!(
+            observed == expected,
+            "证书指纹不匹配：期望 {}，实际 {}",
+            expected,
+            observed
+        );
+    }
     let (welcome, chan) = client_handshake(
         &conn,
         settings.password.as_str(),
@@ -723,7 +738,12 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn settings_require_password_policy_and_strict_pin() {
+    fn settings_allow_password_only_and_validate_optional_pin() {
+        let unpinned =
+            ControllerSettings::new("127.0.0.1".into(), 24443, "abc123".into(), "").unwrap();
+        assert_eq!(unpinned.fingerprint, None);
+        assert_eq!(unpinned.fingerprint_hex(), None);
+        assert!(ControllerSettings::new("127.0.0.1".into(), 24443, "😀😀😀".into(), "").is_err());
         assert!(ControllerSettings::new(
             "127.0.0.1".into(),
             24443,
@@ -773,7 +793,7 @@ mod tests {
             &"AB:11".repeat(16),
         )
         .unwrap();
-        assert_eq!(settings.fingerprint_hex(), "ab11".repeat(16));
+        assert_eq!(settings.fingerprint_hex(), Some("ab11".repeat(16)));
         assert!(ControllerSettings::new(
             "127.0.0.1".into(),
             24443,
