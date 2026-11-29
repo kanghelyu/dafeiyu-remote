@@ -2038,9 +2038,28 @@ mod tests {
                     .is_some()
             );
             drop(activity);
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            let paused_at = capture.stats().captured;
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            // The thread may already be inside a capture when the last session ends;
+            // wait for a stable window instead of assuming one fixed delay.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut paused_at = capture.stats().captured;
+            let mut stable = 0u8;
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let captured = capture.stats().captured;
+                if captured == paused_at {
+                    stable += 1;
+                    if stable == 2 {
+                        break;
+                    }
+                } else {
+                    stable = 0;
+                    assert!(
+                        Instant::now() < deadline,
+                        "会话结束后采集仍未暂停：{captured}"
+                    );
+                    paused_at = captured;
+                }
+            }
             assert_eq!(capture.stats().captured, paused_at);
             capture.stop();
             capture.join().unwrap().unwrap();

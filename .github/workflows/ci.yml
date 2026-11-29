@@ -67,7 +67,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils x11-xserver-utils
+          sudo apt-get install -y xvfb x11-utils x11-xserver-utils libxcb1-dev
           if xdpyinfo -display :99 >/dev/null 2>&1; then
             echo "Refusing to reuse an existing :99 display" >&2
             exit 1
