@@ -1196,13 +1196,12 @@ fn process_arguments(pid: u32) -> Result<Vec<String>> {
     );
     let argc = i32::from_ne_bytes(bytes[..4].try_into().expect("four bytes"));
     ensure!(argc > 0 && argc < 4096, "macOS Host 参数数量非法");
-    let mut offset = 4;
     let mut end = bytes[4..]
         .iter()
         .position(|byte| *byte == 0)
         .map(|relative| 4 + relative)
         .context("macOS 命令行缺少 exec 路径")?;
-    offset = end + 1;
+    let mut offset = end + 1;
     let mut args = Vec::with_capacity(argc as usize);
     for _ in 0..argc {
         end = bytes[offset..]
@@ -1224,20 +1223,8 @@ fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let result = unsafe { libc::kill(pid as i32, 0) };
-        if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
-            return false;
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(state) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if state
-                .rsplit(')')
-                .next()
-                .is_some_and(|tail| tail.trim_start().starts_with('Z'))
-            {
-                return false;
-            }
-        }
-        true
+        let access_denied = std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        (result == 0 || access_denied) && !unix_process_is_zombie(pid)
     }
     #[cfg(windows)]
     {
@@ -1262,6 +1249,24 @@ fn process_alive(pid: u32) -> bool {
     {
         false
     }
+}
+
+#[cfg(target_os = "linux")]
+fn unix_process_is_zombie(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|state| {
+            state
+                .rsplit(')')
+                .next()
+                .map(|tail| tail.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unix_process_is_zombie(_pid: u32) -> bool {
+    false
 }
 
 fn terminate_record(record: &PidRecord) -> Result<()> {
@@ -1676,7 +1681,7 @@ fn startup_register(exe: &Path, config: &Path) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(&path, launch_agent_plist(exe, config)?)?;
     if startup_registered()? {
-        startup_stop(&config)?;
+        startup_stop(config)?;
     }
     let domain = format!("gui/{}", unsafe { libc::getuid() });
     launchctl_checked(
@@ -2020,6 +2025,7 @@ mod tests {
         assert!(split_windows_command_line(r##"host run --config "C:\broken"##).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn windows_command_line_parser_preserves_verbatim_paths() {
         let args = split_windows_command_line(
