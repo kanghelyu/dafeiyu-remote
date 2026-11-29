@@ -14,7 +14,7 @@ android {
         applicationId = "remote.dafeiyu"
         minSdk = 29
         targetSdk = 36
-        versionCode = 5
+        versionCode = 6
         versionName = "0.2.2"
         ndkVersion = "27.1.12297006"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
