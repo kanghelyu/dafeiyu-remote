@@ -362,6 +362,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      # Maven Central 对匿名共享 IP 经常返回 429，缓存之后再遇到抖动就直接重试。
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
       - name: 安装 Rust Android 目标
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -384,10 +393,24 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          bash packaging/android/build.sh \
-            --version "${RELEASE_TAG#v}" \
-            --signing required \
-            --output-dir dist
+          # Maven Central 偶发 429（共享 IP 限流）：有限次数重试，别让一次抖动毁掉整个发布。
+          attempt=1
+          max_attempts=4
+          while true; do
+            if bash packaging/android/build.sh \
+              --version "${RELEASE_TAG#v}" \
+              --signing required \
+              --output-dir dist; then
+              break
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Android 打包在 ${max_attempts} 次尝试后仍然失败"
+              exit 1
+            fi
+            sleep $((attempt * 45))
+            attempt=$((attempt + 1))
+            echo "::warning::Android 打包失败，45s×${attempt} 后重试（第 ${attempt}/${max_attempts} 次）"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: dafeiyu-android
@@ -396,7 +419,7 @@ jobs:
 
   publish:
     name: 发布 GitHub Release
-    needs: [build, windows-installer, linux-packages, android]
+    needs: [build, windows-installer, linux-packages]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
