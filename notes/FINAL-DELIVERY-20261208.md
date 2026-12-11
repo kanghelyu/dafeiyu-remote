@@ -255,3 +255,23 @@
 - 校验脚本：`packaging/linux/verify-deb.sh --package <deb> --version 0.3.0 --arch amd64`。
 - 限制（如实）：DEB 未签名（dpkg 默认不强制）；Linux 当前支持 X11；Linux 查看端只能解 MJPEG，
   连 Windows/macOS 的 H.264 被控端需在被控端加 `--codec mjpeg`。
+
+## 十五、正式开源发布 v0.3.1 与 Linux 端到端验收（2026-12-12）
+
+### 仓库与发布
+- 公开仓库 <https://github.com/kanghelyu/dafeiyu-remote>（PolyForm Noncommercial 1.0.0），正式 Release：<https://github.com/kanghelyu/dafeiyu-remote/releases/tag/v0.3.1>（Latest，非草稿、非预发布）。源码提交顺序：`a4d98d2`（v0.3.0 内容）→ `f618dd8`（workspace 0.3.1）→ CI/发布流水线修复 `dd29d6f`、`663c918`、`d8250a8`、`1f2ffa2`、`db2be34`、`3891d7c`、`14b7843`。
+- 发布附件 7 个（SHA256SUMS 为清单）：Windows `dafeiyu-0.3.1-windows-x86_64-setup.exe`；Linux `dafeiyu_0.3.1_amd64.deb`、`dafeiyu_0.3.1_arm64.deb`、`dafeiyu-0.3.1-1.x86_64.rpm`、`dafeiyu-0.3.1-1.aarch64.rpm`；Android `dafeiyu-0.3.1-release.apk`；以及 `SHA256SUMS`。macOS 安装包本次未生成（CI 的 macOS 构建成员被公共 runner 排队取消/超时），发布说明已如实写明并指向 v0.3.0 的 macOS 包。
+
+### Linux 端到端验收（对已发布附件做的实测，非本地构建）
+- 在 Ubuntu 虚拟机上下载 GitHub 上的 `dafeiyu_0.3.1_amd64.deb`（12,693,524 B，SHA-256 `37C8B99378D613D5F49D5EC24A61C712A1CC2AC1C6EA3C270016392D0AA75CD4`）。
+- `sudo dpkg -i` 从 0.3.0 升级到 0.3.1：`Unpacking dafeiyu (0.3.1) over (0.3.0)`、`Setting up dafeiyu (0.3.1)`，`dpkg -s` 显示 `Status: install ok installed`、`Version: 0.3.1`。
+- `/usr/bin/dfy`、`/usr/bin/dfy-manager`、`/usr/bin/dfy-relay` 三个二进制均报告 `0.3.1`。
+- `packaging/linux/verify-deb.sh --package … --version 0.3.1 --arch amd64` → `DEB verification PASS`。
+- `dfy mcp serve` stdio 烟测（`crates/dfy-cli/tests/mcp_stdio_smoke.py`）→ `PASS: packaged CLI stdio, 2025-11-25 init, fixed tool, negative calls, bounded framing, clean stderr`。
+- X11（`:99`）下 `dfy view --help` 正常；此前同一台机器上做过查看端→Windows 被控端的编码协商验证（自动切换到 MJPEG 并解码）。
+
+### CI / 发布流水线的修复（本次一并提交）
+- `packaging/tests/smoke.py`：发布任务的依赖断言已跟上「publish 等安装包任务而不等 build」的改动，避免 ubuntu 作业因断言过期而红。
+- `.github/workflows/ci.yml`：macOS 成员有独立 90 分钟截止时间；`fail-fast: true`，第一台失败后不再空耗公共 runner。
+- `.github/workflows/release.yml`：`publish` 的 `needs` 改为四个安装包任务 + `!cancelled()` 条件（build 的矩阵成员被取消曾让 `needs.build` 判失败、整个发布被无声跳过）；macOS 安装包任务改用 `pattern: dafeiyu-*-<target>` 清单下载并按实际文件名解包（download-artifact 会把文件名摊平回存储名，固定 glob 匹配不到），产物缺失时输出明确的 `::error::`。
+- 最后一次 CI（`48886898926`，提交 `db2be34`）：windows / ubuntu / macos 三个成员均 `success`；此后两个提交只改 CI 配置与打包断言。
