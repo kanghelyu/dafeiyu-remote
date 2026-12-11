@@ -436,8 +436,12 @@ jobs:
 
   publish:
     name: 发布 GitHub Release
-    needs: [build]
-    if: ${{ !cancelled() }}
+    # 只等安装包任务，不等 build：build 的成员可能被取消（macOS 排队超时），
+    # 但 succeeded() 对 cancelled 也会判 false，会让发布再次无声消失。
+    needs: [windows-installer, linux-packages, macos-installers, android]
+    # 只要至少一个安装包任务成功（或矩阵部分失败但仍有产物）就发布；
+    # 全部失败/跳过时不再发布空版本。
+    if: ${{ !cancelled() && needs.windows-installer.result != 'skipped' && (needs.windows-installer.result == 'success' || needs.linux-packages.result == 'success' || needs.macos-installers.result == 'success' || needs.android.result == 'success' || needs.linux-packages.result == 'failure' || needs.macos-installers.result == 'failure') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
