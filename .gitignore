@@ -2,11 +2,13 @@
 .tmp/
 *.exe
 .env
-# 逆向调研原始资料（内部资料，不随仓库发布）
+# é€†å‘è°ƒç ”åŽŸå§‹èµ„æ–™ï¼ˆå†…éƒ¨èµ„æ–™ï¼Œä¸éšä»“åº“å‘å¸ƒï¼‰
 /research/
-# 逆向调研笔记（内部资料，不随仓库发布）
+# é€†å‘è°ƒç ”ç¬”è®°ï¼ˆå†…éƒ¨èµ„æ–™ï¼Œä¸éšä»“åº“å‘å¸ƒï¼‰
 /notes/*
-# 仅发布本项目的验收证据与交接记录；UU/逆向 reconnaissance 全部留在本地
+# ä»…å‘å¸ƒæœ¬é¡¹ç›®çš„éªŒæ”¶è¯æ®ä¸Žäº¤æŽ¥è®°å½•ï¼›UU/é€†å‘ reconnaissance å…¨éƒ¨ç•™åœ¨æœ¬åœ°
+!notes/FINAL-DELIVERY-20261208.md
+!notes/ROLE-MATRIX-20261210.md
 !notes/HANDOFF.md
 !notes/000-owner-brief.md
 !notes/security-audit-current.md
@@ -34,24 +36,24 @@
 !notes/login-vdisplay-coexistence-20261128.md
 !notes/connection-background-lifecycle-20261129.md
 !notes/android-signing-release-20261128.md
-# 设备私钥（genkey 产物），绝不入库
+# è®¾å¤‡ç§é’¥ï¼ˆgenkey äº§ç‰©ï¼‰ï¼Œç»ä¸å…¥åº“
 device.key
 device.pub
-# Android 发布签名材料，绝不入库
+# Android å‘å¸ƒç­¾åææ–™ï¼Œç»ä¸å…¥åº“
 *.jks
 *.keystore
 key.properties
 dafeiyu-release-credentials.properties
-# 客户端中继池（含预共享密钥），绝不入库
+# å®¢æˆ·ç«¯ä¸­ç»§æ± ï¼ˆå«é¢„å…±äº«å¯†é’¥ï¼‰ï¼Œç»ä¸å…¥åº“
 dfy-relay-profiles.toml
 *.relay-profiles.toml
 *.relay-profiles.toml.tmp.*
-# 构建/检查日志
+# æž„å»º/æ£€æŸ¥æ—¥å¿—
 *.log
 deploy/relay.toml
 # driver build outputs (build-cl.bat / build.bat)
 crates/dfy-vdisplay/driver/out/
 
-# 驱动构建产物（打包进安装包的已签名载荷保留在 packaging/windows/vdisplay-driver）
+# é©±åŠ¨æž„å»ºäº§ç‰©ï¼ˆæ‰“åŒ…è¿›å®‰è£…åŒ…çš„å·²ç­¾åè½½è·ä¿ç•™åœ¨ packaging/windows/vdisplay-driverï¼‰
 crates/dfy-vdisplay/driver/out/
 packaging/windows/vdisplay-driver/*.pdb
