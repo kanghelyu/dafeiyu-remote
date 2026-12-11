@@ -477,44 +477,36 @@ fn main() -> Result<()> {
     }
 
     // Windows 的默认主线程栈只有 1 MiB，而 `selftest`/`demo-*` 会在同一个 future 里再放下
-    // 一整套进程内 Agent + Client（QUIC 端点、编解码器、采集器）。CI 的 release + 内联构建会把它们
-    // 展开到主线程栈上，以 STATUS_STACK_OVERFLOW (0xC00000FD) 退出。因此不只把它放到自定义大
-    // 栈线程，还要在进入命令主体之前先在当前线程建好 Tokio 运行时：
-    // tokio 的 multi-thread `block_on` 不会把 `park()` 作业全部推到工作线程，
-    // 一些大结构仍会在调用者线程上展开。
-    fn run_on_large_stack<R: Send + 'static>(
-        label: &str,
-        body: impl FnOnce() -> R + Send + 'static,
-    ) -> Result<R> {
-        const COMMAND_STACK_BYTES: usize = 64 * 1024 * 1024;
-        let dispatcher = std::thread::Builder::new()
-            .name(format!("dfy-{label}"))
-            .stack_size(COMMAND_STACK_BYTES)
-            .spawn(body)
-            .context("创建命令行工作线程失败")?;
-        match dispatcher.join() {
-            Ok(result) => Ok(result),
-            Err(_) => anyhow::bail!("命令行工作线程异常终止"),
-        }
-    }
-
-    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        let result = run_on_large_stack("command", move || {
-            runtime.block_on(run_command(cli.command, manager_close_signal))
-        })?;
-        return result;
-    }
-
-    run_on_large_stack("command", move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+    // 一整套进程内 Agent + Client（QUIC 端点、编解码器、采集器）。CI 的 debug 构建会把它们
+    // 展开到主线程栈上，以 STATUS_STACK_OVERFLOW (0xC00000FD) 退出，所以命令主体不能在主线程里跑。
+    // 两个关键约束：
+    // 1. 这里只能是一个小胶水函数——把整个 `run_command` 技能作为参数传进线程会让它在 `main`
+    //    的栈帧里先展开一次（我们已经试过，CI 仍在 `thread 'main' has overflowed` 上挂掉）。
+    // 2. `runtime.block_on(...)` 不要作为参数传入：那样 future 会在调用者（主线程）上先展开一次。
+    //    因此把创建运行时 + `block_on` 整段放到带 `#[inline(never)]` 的常规函数里，
+    //    让编译器将它安排在大栈线程的栈帧上。
+    #[inline(never)]
+    fn dispatch_command(
+        command: Command,
+        manager_close_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("创建 Tokio 运行时失败")?;
-        runtime.block_on(run_command(cli.command, manager_close_signal))
-    })?
+        runtime.block_on(run_command(command, manager_close_signal))
+    }
+
+    const COMMAND_STACK_BYTES: usize = 64 * 1024 * 1024;
+    let dispatcher = std::thread::Builder::new()
+        .name("dfy-command".to_owned())
+        .stack_size(COMMAND_STACK_BYTES)
+        .spawn(move || dispatch_command(cli.command, manager_close_signal))
+        .context("创建命令行工作线程失败")?;
+    match dispatcher.join() {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("命令行工作线程异常终止"),
+    }
 }
 
 async fn build_view_options(
