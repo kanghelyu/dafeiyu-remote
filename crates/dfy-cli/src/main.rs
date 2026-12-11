@@ -476,37 +476,31 @@ fn main() -> Result<()> {
         };
     }
 
-    // Windows 的默认主线程栈只有 1 MiB，而 `selftest`/`demo-*` 会在同一个 future 里再放下
-    // 一整套进程内 Agent + Client（QUIC 端点、编解码器、采集器）。CI 的 debug 构建会把它们
-    // 展开到主线程栈上，以 STATUS_STACK_OVERFLOW (0xC00000FD) 退出，所以命令主体不能在主线程里跑。
-    // 两个关键约束：
-    // 1. 这里只能是一个小胶水函数——把整个 `run_command` 技能作为参数传进线程会让它在 `main`
-    //    的栈帧里先展开一次（我们已经试过，CI 仍在 `thread 'main' has overflowed` 上挂掉）。
-    // 2. `runtime.block_on(...)` 不要作为参数传入：那样 future 会在调用者（主线程）上先展开一次。
-    //    因此把创建运行时 + `block_on` 整段放到带 `#[inline(never)]` 的常规函数里，
-    //    让编译器将它安排在大栈线程的栈帧上。
-    #[inline(never)]
-    fn dispatch_command(
-        command: Command,
-        manager_close_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("创建 Tokio 运行时失败")?;
-        runtime.block_on(run_command(command, manager_close_signal))
-    }
-
+    // Windows CI 上 `dfy selftest` 会以 STATUS_STACK_OVERFLOW (0xC00000FD) 退出，
+    // 崩溃线程是 `main`：selftest 在同一个 future 里再放下一整套进程内 Agent + Client
+    // （QUIC 端点、编解码器、采集器），debug 构建下这些 async 状态机帧加起来超过主线程栈。
+    //
+    // 只把命令主体丢进大栈线程还不够——`std::thread::Builder::spawn` 的参数要求
+    // `Send + 'static`，闭包和 `Command`（含 String 字段）会在调用者（主线程）的栈帧里
+    // 构造，CI 的 1 MiB 主线程栈在进入大栈线程之前就已经被展开的帧撞穿（试过三种写法，
+    // CI 仍报 `thread 'main' has overflowed its stack`）。所以这里让 `main` 退回最小胶水，
+    // 在进入任何重型代码之前就 `spawn` 一个空闭包，命令主体由大栈线程自己构造。
     const COMMAND_STACK_BYTES: usize = 64 * 1024 * 1024;
     let dispatcher = std::thread::Builder::new()
         .name("dfy-command".to_owned())
         .stack_size(COMMAND_STACK_BYTES)
-        .spawn(move || dispatch_command(cli.command, manager_close_signal))
+        .spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("创建 Tokio 运行时失败")?;
+            runtime.block_on(run_command(cli.command, manager_close_signal))
+        })
         .context("创建命令行工作线程失败")?;
     match dispatcher.join() {
         Ok(result) => result,
         Err(panic) => {
-            // 这个峥阑只为了让命令主体跑在大栈线程上；真正的崩溃内容必须原样
+            // 这个兜底只为让命令主体跑在大栈线程上；真正的崩溃内容必须原样
             // 传给宿主（包括栈溢出这类不带消息的 panic），否则会丢掉根因。
             match panic.downcast_ref::<String>() {
                 Some(message) => anyhow::bail!("{message}"),
