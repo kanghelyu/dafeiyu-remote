@@ -57,3 +57,4 @@ crates/dfy-vdisplay/driver/out/
 # é©±åŠ¨æž„å»ºäº§ç‰©ï¼ˆæ‰“åŒ…è¿›å®‰è£…åŒ…çš„å·²ç­¾åè½½è·ä¿ç•™åœ¨ packaging/windows/vdisplay-driverï¼‰
 crates/dfy-vdisplay/driver/out/
 packaging/windows/vdisplay-driver/*.pdb
+!notes/GITHUB-RELEASE-STATUS-20261212.md
