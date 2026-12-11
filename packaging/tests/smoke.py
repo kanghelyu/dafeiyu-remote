@@ -83,7 +83,10 @@ def check_workflow() -> None:
     for tag, expected in (("v1.2.3-rc.1", "true"), ("v1.2.3+build-5", "false"), ("v1.2.3-rc.1+build-5", "true"), ("v1.2.3", "false")):
         result = run("bash", "-c", 'version="${1#v}"; if [[ "${version%%+*}" == *-* ]]; then printf true; else printf false; fi', "bash", tag)
         assert result.stdout == expected
-    assert text.count("tar -xzf archive/dafeiyu-*.tar.gz -C binaries") == 2
+    # Linux 安装包任务仍从 archive/ 解包；macOS 安装包改为按目标取清单产物
+    # （构建成员被取消时给出明确错误）。
+    assert text.count("tar -xzf archive/dafeiyu-*.tar.gz -C binaries") == 1
+    assert text.count("tar -xzf archive-files/dafeiyu-*.tar.gz -C binaries") == 1
     assert text.count("--binary-dir binaries") == 3
     print("PASS workflow dependencies, matrix, tag/version checks, permissions, installer filter and secret hooks")
 
