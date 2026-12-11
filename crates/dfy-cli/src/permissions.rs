@@ -90,7 +90,9 @@ impl PrivacyPane {
 /// 查询当前进程被系统认可的权限状态。
 pub fn report() -> PermissionReport {
     PermissionReport {
-        screen_capture: PermissionStatus::from_check(dfy_input::permissions::screen_capture_trusted()),
+        screen_capture: PermissionStatus::from_check(
+            dfy_input::permissions::screen_capture_trusted(),
+        ),
         input_injection: PermissionStatus::from_check(
             dfy_input::permissions::accessibility_trusted(),
         ),
@@ -133,11 +135,7 @@ pub fn open_privacy_pane(pane: PrivacyPane) -> Result<()> {
 
 /// 命令行入口：`dfy permissions [--json] [--request]`。
 pub fn run(json: bool, request_prompt: bool) -> Result<()> {
-    let report = if request_prompt {
-        request()
-    } else {
-        report()
-    };
+    let report = if request_prompt { request() } else { report() };
     if json {
         println!(
             "{{\"platform\":\"{}\",\"screen_capture\":\"{}\",\"input_injection\":\"{}\",\"all_granted\":{}}}",
@@ -175,6 +173,8 @@ pub fn run(json: bool, request_prompt: bool) -> Result<()> {
 pub fn open_panel() -> Result<()> {
     open_privacy_pane(PrivacyPane::ScreenCapture)?;
     open_privacy_pane(PrivacyPane::Accessibility)?;
-    println!("已打开「系统设置 → 隐私与安全性」：请分别允许“屏幕录制”与“辅助功能”，然后重新启动被控端");
+    println!(
+        "已打开「系统设置 → 隐私与安全性」：请分别允许“屏幕录制”与“辅助功能”，然后重新启动被控端"
+    );
     Ok(())
 }

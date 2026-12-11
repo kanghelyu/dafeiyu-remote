@@ -51,3 +51,7 @@ dfy-relay-profiles.toml
 deploy/relay.toml
 # driver build outputs (build-cl.bat / build.bat)
 crates/dfy-vdisplay/driver/out/
+
+# 驱动构建产物（打包进安装包的已签名载荷保留在 packaging/windows/vdisplay-driver）
+crates/dfy-vdisplay/driver/out/
+packaging/windows/vdisplay-driver/*.pdb

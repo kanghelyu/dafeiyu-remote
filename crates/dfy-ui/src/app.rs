@@ -2100,7 +2100,10 @@ pub(crate) fn build_event_loop() -> anyhow::Result<EventLoop<UiCommand>> {
         builder.with_any_thread(true);
         Ok(builder.build()?)
     }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
     {
         // CLI 把 viewer 窗口跑在名为 `dfy-viewer-ui` 的 OS 线程（非进程主线程），
         // 而 X11/Wayland 默认只允许在主线程创建事件循环。两者都支持 `any_thread`，
@@ -2823,10 +2826,7 @@ mod tests {
             };
             let mut pixels = vec![0x0012_3456; (width * height) as usize];
             ViewerApp::paint_overlays(&mut pixels, width, height, &layout, None, &overlay);
-            assert_ne!(
-                pixels[(dialog.y as u32 * width + dialog.x as u32) as usize],
-                0x0012_3456
-            );
+            assert_ne!(pixels[(dialog.y * width + dialog.x) as usize], 0x0012_3456);
 
             for (fps, preset) in [
                 (30, QualityPreset::Smooth),

@@ -1868,9 +1868,7 @@ fn launch_agent_loaded(uid: u32) -> bool {
         .args(["print", &format!("gui/{uid}/{SERVICE}")])
         .output()
     {
-        Ok(output) => {
-            output.status.success() || !launchd_output_is_not_loaded(&output)
-        }
+        Ok(output) => output.status.success() || !launchd_output_is_not_loaded(&output),
         Err(_) => true,
     }
 }
@@ -1880,7 +1878,7 @@ fn launch_agent_loaded(uid: u32) -> bool {
 /// with `UURemoteService`). SSH and launchd both start processes outside the GUI
 /// session, and the Accessibility check there resolves to the helper's own code
 /// identity, which the app's grant never matches.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any()))]
 fn restart_via_bundle(exe: &Path) -> Result<bool> {
     let Some(main) = bundle_main_executable(exe) else {
         return Ok(false);
@@ -1895,16 +1893,6 @@ fn restart_via_bundle(exe: &Path) -> Result<bool> {
         .spawn()
         .with_context(|| format!("启动 {} 失败", main.display()))?;
     Ok(true)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn restart_via_bundle(_exe: &Path) -> Result<bool> {
-    Ok(false)
-}
-
-fn launch_self_when_ready(exe: &Path) -> Result<()> {
-    restart_via_bundle(exe)?;
-    Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

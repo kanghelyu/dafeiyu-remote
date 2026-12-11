@@ -1837,10 +1837,8 @@ impl ManagerApp {
             for child in &mut self.children {
                 if matches!(child.child.try_wait(), Ok(None) | Err(_)) {
                     all_exited = false;
-                    if Instant::now() >= deadline {
-                        if child.child.kill().is_ok() {
-                            child.stop.mark_force_sent();
-                        }
+                    if Instant::now() >= deadline && child.child.kill().is_ok() {
+                        child.stop.mark_force_sent();
                     }
                 }
             }
@@ -3549,7 +3547,8 @@ impl ManagerApp {
                 if ui.button("重新检查").clicked() {
                     self.refresh_permissions();
                 }
-                if cfg!(target_os = "macos") && ui.add(primary_button("去开启权限")).clicked() {
+                if cfg!(target_os = "macos") && ui.add(primary_button("去开启权限")).clicked()
+                {
                     self.request_permissions();
                 }
             });
@@ -3566,17 +3565,17 @@ impl ManagerApp {
         });
     }
 
-/// 运行 `dfy permissions …` 并取回标准输出。
-fn run_permissions_cli(dfy: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new(dfy)
-        .args(args)
-        .output()
-        .with_context(|| format!("运行 {} permissions 失败", dfy.display()))?;
-    if !output.status.success() {
-        bail!("dfy permissions 退出码 {:?}", output.status.code());
+    /// 运行 `dfy permissions …` 并取回标准输出。
+    fn run_permissions_cli(dfy: &Path, args: &[&str]) -> Result<String> {
+        let output = Command::new(dfy)
+            .args(args)
+            .output()
+            .with_context(|| format!("运行 {} permissions 失败", dfy.display()))?;
+        if !output.status.success() {
+            bail!("dfy permissions 退出码 {:?}", output.status.code());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
 
     /// 读取 macOS 系统权限状态（其它平台显示为无需授权）。
     fn refresh_permissions(&mut self) {
@@ -5205,8 +5204,8 @@ fn run_host_only(args: &Args, config: &Path) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    let mut child =
-        spawn_command(&mut command).with_context(|| format!("启动被控端失败：{}", dfy.display()))?;
+    let mut child = spawn_command(&mut command)
+        .with_context(|| format!("启动被控端失败：{}", dfy.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         let line = format!("{}\n", secret.get());
         if stdin.write_all(line.as_bytes()).is_err() {
@@ -5726,9 +5725,11 @@ mod tests {
 
     #[test]
     fn failed_submission_consumes_control_request_before_validation() {
-        let mut form = ConnectForm::default();
-        form.request_control = true;
-        form.clipboard = true;
+        let mut form = ConnectForm {
+            request_control: true,
+            clipboard: true,
+            ..Default::default()
+        };
         let request_control = form.take_control_request();
         let clipboard = form.take_clipboard_request();
         assert!(request_control);

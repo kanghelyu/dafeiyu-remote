@@ -480,7 +480,9 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                         windows_virtual_monitor = Some(picked);
                     }
                 } else {
-                    tracing::warn!("虚拟显示后端已就绪，但枚举不到对应的 DXGI 输出，退回按编号选择显示器");
+                    tracing::warn!(
+                        "虚拟显示后端已就绪，但枚举不到对应的 DXGI 输出，退回按编号选择显示器"
+                    );
                 }
             }
             enumerated
@@ -2458,7 +2460,8 @@ pub async fn run_view_with_ui(
             "[view] 警告：收到 {} 帧但没有解出画面；若被控端是 Linux（默认 MJPEG），请加 --codec mjpeg 重试",
             stats.frames
         );
-    }    println!(
+    }
+    println!(
         "[view] RTT = {:?} ms，结束原因 = {}，质量反馈窗口 = {}，收尾解码 = {}",
         stats.rtt_ms, stats.end_reason, stats.feedback_windows_sent, stats.drained_frames
     );

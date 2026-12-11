@@ -10,18 +10,13 @@ pub struct Config {
 }
 
 /// Quick presets change the requested FPS/bitrate draft only. Resolution is kept.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum QualityPreset {
     Smooth,
     Standard,
     Sharp,
+    #[default]
     Custom,
-}
-
-impl Default for QualityPreset {
-    fn default() -> Self {
-        Self::Custom
-    }
 }
 
 impl QualityPreset {

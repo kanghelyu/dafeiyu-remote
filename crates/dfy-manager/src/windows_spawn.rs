@@ -370,18 +370,16 @@ fn resolve_program_path(program: &Path) -> io::Result<PathBuf> {
             directories.push(directory.to_path_buf());
         }
     }
-    if let Some(directory) = read_directory(|buffer| unsafe {
-        GetSystemDirectoryW(Some(buffer))
-    }) {
+    if let Some(directory) = read_directory(|buffer| unsafe { GetSystemDirectoryW(Some(buffer)) }) {
         directories.push(directory);
     }
-    if let Some(directory) = read_directory(|buffer| unsafe {
-        GetWindowsDirectoryW(Some(buffer))
-    }) {
+    if let Some(directory) = read_directory(|buffer| unsafe { GetWindowsDirectoryW(Some(buffer)) })
+    {
         directories.push(directory);
     }
     if let Some(path) = std::env::var_os("PATH") {
-        directories.extend(std::env::split_paths(&path).filter(|path| !path.as_os_str().is_empty()));
+        directories
+            .extend(std::env::split_paths(&path).filter(|path| !path.as_os_str().is_empty()));
     }
 
     for directory in directories {

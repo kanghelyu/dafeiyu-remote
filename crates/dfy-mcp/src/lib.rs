@@ -107,8 +107,8 @@ fn handle_value(value: Value, state: &mut ServerState) -> Option<Value> {
         return respond(id, invalid_request());
     };
     if method == "notifications/initialized" {
-        if id.is_some() {
-            return Some(error_value(id.unwrap(), invalid_request()));
+        if let Some(id) = id {
+            return Some(error_value(id, invalid_request()));
         }
         if state.initialized && optional_empty_object(object.get("params")) {
             state.ready = true;
@@ -542,6 +542,6 @@ mod tests {
         serve(&mut input, &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output[..output.len() - 1]).unwrap();
         assert_eq!(response["error"]["code"], ERR_INVALID_REQUEST);
-        assert!(MAX_LINE_BYTES >= 1024);
+        const _: () = assert!(MAX_LINE_BYTES >= 1024);
     }
 }
