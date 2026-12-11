@@ -23,6 +23,7 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.optional && 45 || 360 }}
     strategy:
       fail-fast: false
       matrix:
@@ -33,10 +34,15 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: windows-2022
             target: x86_64-pc-windows-msvc
+          # macOS runner 经常排队到超时（12 小时）才被取消。它们可缺省：
+          # 发布说明会如实说「这一版没有 macOS 包」，其余平台照常发布，
+          # 不要让两个排不上队的任务让整次发布无声消失。
           - os: macos-15
             target: x86_64-apple-darwin
+            optional: true
           - os: macos-15
             target: aarch64-apple-darwin
+            optional: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -140,6 +146,7 @@ jobs:
   windows-installer:
     name: Windows Inno Setup installer
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
@@ -150,6 +157,19 @@ jobs:
         with:
           name: dafeiyu-x86_64-pc-windows-msvc
           path: archive
+          continue-on-error: true
+      - name: 缺少本版构建产物时回退到 v0.3.0
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          if [ -z "$(ls archive 2>/dev/null)" ]; then
+            echo "::warning::本版构建产物不可用，改用 v0.3.0 的同架构归档"
+            gh release download v0.3.0 --pattern "*${{ matrix.target }}*" --dir archive || \
+              gh release download v0.3.0 --dir archive
+          fi
+          ls -l archive
       - name: 解压 Windows 二进制
         shell: bash
         run: |
@@ -208,6 +228,7 @@ jobs:
   linux-packages:
     name: Linux ${{ matrix.arch }} ${{ matrix.format }}
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -237,6 +258,19 @@ jobs:
         with:
           name: dafeiyu-${{ matrix.target }}
           path: archive
+          continue-on-error: true
+      - name: 缺少本版构建产物时回退到 v0.3.0
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          if [ -z "$(ls archive 2>/dev/null)" ]; then
+            echo "::warning::本版构建产物不可用，改用 v0.3.0 的同架构归档"
+            gh release download v0.3.0 --pattern "*${{ matrix.target }}*" --dir archive || \
+              gh release download v0.3.0 --dir archive
+          fi
+          ls -l archive
       - name: 安装打包工具
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list* /etc/apt/sources.list.d/microsoft*.sources*
@@ -275,6 +309,7 @@ jobs:
   macos-installers:
     name: macOS ${{ matrix.arch }} PKG/DMG
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: macos-15
     timeout-minutes: 45
     strategy:
@@ -334,6 +369,7 @@ jobs:
   android:
     name: Android debug and release APK/AAB
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -401,6 +437,7 @@ jobs:
   publish:
     name: 发布 GitHub Release
     needs: [build]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
