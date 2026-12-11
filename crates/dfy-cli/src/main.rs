@@ -443,6 +443,7 @@ fn main() -> Result<()> {
         } => Some(manager_close::start_listener()?),
         _ => None,
     };
+    #[cfg(target_os = "macos")]
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -475,7 +476,26 @@ fn main() -> Result<()> {
         };
     }
 
-    runtime.block_on(run_command(cli.command, manager_close_signal))
+    // Windows 的默认主线程栈只有 1 MiB；`selftest`/`demo-*` 会在同一个 future 里再放下
+    // 一整套进程内 Agent + Client（QUIC 端点、编解码器、采集器），release + 内联后
+    // 栈帧远超 1 MiB，MSVC 构建在 CI 上会以 STATUS_STACK_OVERFLOW (0xC00000FD) 退出。
+    // 把命令行主体放到大栈线程上执行，避免平台默认栈大小决定成败。
+    const COMMAND_STACK_BYTES: usize = 16 * 1024 * 1024;
+    let dispatcher = std::thread::Builder::new()
+        .name("dfy-command".to_owned())
+        .stack_size(COMMAND_STACK_BYTES)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("创建 Tokio 运行时失败")?;
+            runtime.block_on(run_command(cli.command, manager_close_signal))
+        })
+        .context("创建命令行工作线程失败")?;
+    match dispatcher.join() {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("命令行工作线程异常终止"),
+    }
 }
 
 async fn build_view_options(

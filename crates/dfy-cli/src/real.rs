@@ -429,7 +429,10 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
         #[cfg(windows)]
         let monitors = {
             let mut enumerated = PlatformCapturer::monitors().context("枚举显示器失败")?;
-            if let Some(displays) = &virtual_displays {
+            if let Some(displays) = virtual_displays
+                .as_deref()
+                .filter(|_| cfg!(any(windows, target_os = "linux")))
+            {
                 // IddCx publishes the monitor asynchronously (a few hundred ms is normal),
                 // and outputs adopted from a previous process are already attached.  Wait
                 // until our adapter owns as many outputs as this lease is responsible for,
@@ -453,10 +456,10 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                     .or_else(|| ours.first())
                     .cloned()
                 {
-                    if !virtual_monitors_before
+                    let known = virtual_monitors_before
                         .iter()
-                        .any(|before| before.name == picked.name)
-                    {
+                        .any(|before| before.name == picked.name);
+                    if !known {
                         tracing::info!(
                             monitor = %picked.name,
                             x = picked.x,

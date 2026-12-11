@@ -658,6 +658,8 @@ enum ChildKind {
 const VIEWER_CLOSE_GRACE: Duration = Duration::from_secs(3);
 const VIEWER_CLOSE_FRAME: u8 = 0x01;
 
+/// 只有 Windows 的私有关闭通道（`--manager-close-channel`）需要这两个参数。
+#[cfg(windows)]
 fn add_manager_viewer_lifetime_args(command: &mut DfyCommand) {
     command.args(["--manager-close-channel", "--until-closed"]);
 }
@@ -1684,7 +1686,7 @@ impl ManagerApp {
 
     fn spawn_dfy(
         &mut self,
-        mut command: DfyCommand,
+        #[cfg_attr(not(windows), allow(unused_mut))] mut command: DfyCommand,
         password: &str,
         kind: ChildKind,
         label: &str,
@@ -5340,6 +5342,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn manager_viewer_gets_private_close_channel_and_interactive_lifetime_flags() {
         let mut command = DfyCommand::new(Path::new("dfy"));

@@ -310,7 +310,7 @@ mod macos {
         ])
     }
 
-    fn boolean(value: bool) -> Owned {
+    fn boolean(_value: bool) -> Owned {
         Owned(unsafe { kCFBooleanTrue })
     }
 

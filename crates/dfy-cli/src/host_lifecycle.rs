@@ -1873,28 +1873,6 @@ fn launch_agent_loaded(uid: u32) -> bool {
     }
 }
 
-/// Run the host through the *app bundle* so macOS attributes the TCC checks to
-/// `remote.dafeiyu.app` instead of the nested `dfy` helper (UU Remote does the same
-/// with `UURemoteService`). SSH and launchd both start processes outside the GUI
-/// session, and the Accessibility check there resolves to the helper's own code
-/// identity, which the app's grant never matches.
-#[cfg(all(target_os = "macos", any()))]
-fn restart_via_bundle(exe: &Path) -> Result<bool> {
-    let Some(main) = bundle_main_executable(exe) else {
-        return Ok(false);
-    };
-    let mut command = Command::new(&main);
-    command.arg("--permissions");
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-        .spawn()
-        .with_context(|| format!("启动 {} 失败", main.display()))?;
-    Ok(true)
-}
-
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn startup_register(_: &Path, _: &Path) -> Result<()> {
     bail!("此平台不支持登录自启动")
@@ -1907,6 +1885,7 @@ fn startup_stop(_: &Path) -> Result<()> {
 fn startup_unregister() -> Result<()> {
     Ok(())
 }
+
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn startup_registered() -> Result<bool> {
     Ok(false)

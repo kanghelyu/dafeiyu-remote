@@ -13,6 +13,7 @@ pub struct ManagedVirtualDisplays {
     ids: Vec<u32>,
     /// How many of `ids` were already attached before this process started
     /// (leftovers from a forced exit that were adopted instead of duplicated).
+    #[cfg(windows)]
     reused: u32,
     selected: u32,
 }
@@ -106,11 +107,13 @@ impl ManagedVirtualDisplays {
                 )
             })?);
         }
+        #[cfg(windows)]
         let reused = first_new;
         let selected = ids[selected as usize];
         Ok(Self {
             backend,
             ids,
+            #[cfg(windows)]
             reused,
             selected,
         })
@@ -125,11 +128,14 @@ impl ManagedVirtualDisplays {
     }
 
     /// Number of displays adopted from a previous (crashed) agent process.
+    /// 只有 Windows 在把虚拟屏匹配到 DXGI 输出时才需要这份诊断信息。
+    #[cfg(windows)]
     pub fn reused_count(&self) -> u32 {
         self.reused
     }
 
     /// Index of the selected display inside [`Self::ids`].
+    #[cfg(windows)]
     pub fn selected_index(&self) -> usize {
         self.ids
             .iter()

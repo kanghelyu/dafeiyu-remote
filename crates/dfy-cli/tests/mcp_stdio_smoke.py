@@ -7,6 +7,17 @@ import sys
 import threading
 
 PROTOCOL = "2025-11-25"
+# 从工作区 Cargo.toml 读取当前版本，避免每次发版手改断言。
+VERSION = "0.0.0"
+_toml = __file__.rsplit("/crates/", 1)[0] if "/crates/" in __file__ else "."
+try:
+    import re
+    with open(_toml + "/Cargo.toml", encoding="utf-8") as _fh:
+        _m = re.search(r'^version\s*=\s*"([^"]+)"', _fh.read(), re.M)
+    if _m:
+        VERSION = _m.group(1)
+except OSError:
+    pass
 LIMIT = 16 * 1024
 if len(sys.argv) != 2:
     raise SystemExit("usage: mcp_stdio_smoke.py PATH_TO_DFY")
@@ -65,7 +76,7 @@ try:
         "clientInfo": {"name": "offline-smoke", "title": "SYNTHETIC_CLIENT_TITLE_MARKER", "version": "1"},
     }, 2)
     assert init["result"]["protocolVersion"] == PROTOCOL
-    assert init["result"]["serverInfo"]["version"] == "0.2.2"
+    assert init["result"]["serverInfo"]["version"] == VERSION, init["result"]["serverInfo"]
     assert init["result"]["capabilities"] == {"tools": {}}
     assert "SYNTHETIC_CLIENT_TITLE_MARKER" not in json.dumps(init)
     assert "SYNTHETIC_EXPERIMENTAL_MARKER" not in json.dumps(init)
@@ -77,7 +88,7 @@ try:
     assert listed[0]["annotations"] == {"readOnlyHint": True, "openWorldHint": False}
     result = send(proc, "tools/call", {"name": "get_diagnostics", "arguments": {}}, 5)
     report = json.loads(result["result"]["content"][0]["text"])
-    assert report == {"product": "Dafeiyu", "version": "0.2.2", "transport": "stdio", "access": "diagnostics_only"}
+    assert report == {"product": "Dafeiyu", "version": VERSION, "transport": "stdio", "access": "diagnostics_only"}
     assert set(report) == {"product", "version", "transport", "access"}
     secret = "SYNTHETIC_DENY_MARKER"
     for i, method, params in [

@@ -5,11 +5,15 @@ use std::sync::Arc;
 
 #[cfg(not(windows))]
 use anyhow::bail;
-use anyhow::{Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
 
-pub const CLOSE_FRAME: u8 = 0x01;
+#[cfg(any(windows, test))]
+const CLOSE_FRAME: u8 = 0x01;
 
-pub fn is_close_frame(frame: &[u8]) -> bool {
+#[cfg(any(windows, test))]
+fn is_close_frame(frame: &[u8]) -> bool {
     frame == [CLOSE_FRAME]
 }
 
