@@ -442,10 +442,27 @@ jobs:
     permissions:
       contents: write
     steps:
+      # merge-multiple 会裁掉 artifacts/<name>/ 这层目录，于是 v0.3.0 的归档与安装包文件名
+      # 彼此重名（deb 改写 SHA256SUMS、macOS 的 unnamed PKG 撞名）时相互覆盖——轻则丢文件，
+      # 重则让工作区的 Cargo.toml/Cargo.lock 被 0.3.0 的归档覆盖。这里让 download-artifact
+      # 保留 artifacts/<artifact 名>/ 这一层，再摊平到 artifacts/<名字>。
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
-          merge-multiple: true
+          path: artifact-staging
+      - name: 按产物名摊平下载结果
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p artifacts
+          for dir in artifact-staging/*/; do
+            [ -d "$dir" ] || continue
+            for file in "$dir"*; do
+              [ -f "$file" ] || continue
+              mv "$file" "artifacts/$(basename "$file")"
+            done
+          done
+          rm -rf artifact-staging
+          ls -l artifacts | head -40
 
       - name: 只整理各端安装包
         shell: bash
