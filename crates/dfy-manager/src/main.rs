@@ -6,7 +6,9 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +28,16 @@ use eframe::egui::{
 use rand::{distributions::Alphanumeric, Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
+
+mod process_command;
+#[cfg(windows)]
+mod windows_spawn;
+use process_command::DfyCommand;
+
+#[cfg(windows)]
+type ManagedProcess = windows_spawn::Child;
+#[cfg(not(windows))]
+type ManagedProcess = Child;
 
 const APP_TITLE: &str = "大肥鱼远程";
 
@@ -65,6 +77,11 @@ struct Args {
     tab: Option<String>,
     #[arg(long, value_name = "FILE")]
     font: Option<PathBuf>,
+    /// 无界面后台被控端模式：读取保存的 Host 配置并直接启动 `dfy agent`。
+    /// 登录项（LaunchAgent/计划任务）用这个模式运行应用包内的主程序，
+    /// 让被控端继承应用包的权限（macOS 的屏幕录制/辅助功能），与 UU 远程做法一致。
+    #[arg(long, value_name = "FILE")]
+    host_only: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +364,7 @@ struct ViewerRequest {
     relay_tag: String,
     fingerprint: String,
     clipboard: bool,
+    request_control: bool,
     device_id: Option<String>,
 }
 
@@ -358,8 +376,19 @@ struct ConnectForm {
     relay_tag: String,
     fingerprint: String,
     clipboard: bool,
+    request_control: bool,
     show_password: bool,
     remember_password: bool,
+}
+
+impl ConnectForm {
+    fn take_control_request(&mut self) -> bool {
+        std::mem::take(&mut self.request_control)
+    }
+
+    fn take_clipboard_request(&mut self) -> bool {
+        std::mem::take(&mut self.clipboard)
+    }
 }
 
 impl Default for ConnectForm {
@@ -371,7 +400,8 @@ impl Default for ConnectForm {
             use_relay: false,
             relay_tag: String::new(),
             fingerprint: String::new(),
-            clipboard: true,
+            clipboard: false,
+            request_control: false,
             show_password: false,
             remember_password: true,
         }
@@ -625,12 +655,63 @@ enum ChildKind {
     Agent,
 }
 
+const VIEWER_CLOSE_GRACE: Duration = Duration::from_secs(3);
+const VIEWER_CLOSE_FRAME: u8 = 0x01;
+
+fn add_manager_viewer_lifetime_args(command: &mut DfyCommand) {
+    command.args(["--manager-close-channel", "--until-closed"]);
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ChildStopLifecycle {
+    requested_at: Option<Instant>,
+    force_sent: bool,
+    exited: bool,
+}
+
+impl ChildStopLifecycle {
+    fn request(&mut self, now: Instant) -> bool {
+        if self.requested_at.is_some() || self.exited {
+            return false;
+        }
+        self.requested_at = Some(now);
+        true
+    }
+
+    fn is_closing(self) -> bool {
+        self.requested_at.is_some() && !self.exited
+    }
+
+    fn force_due(self, now: Instant) -> bool {
+        !self.exited
+            && !self.force_sent
+            && self
+                .requested_at
+                .is_some_and(|started| now.saturating_duration_since(started) >= VIEWER_CLOSE_GRACE)
+    }
+
+    fn mark_force_sent(&mut self) {
+        self.force_sent = true;
+    }
+
+    fn mark_exited(&mut self) {
+        self.exited = true;
+    }
+}
+
+fn write_viewer_close_request(writer: &mut impl Write) -> io::Result<()> {
+    writer.write_all(&[VIEWER_CLOSE_FRAME])?;
+    writer.flush()
+}
+
 struct ManagedChild {
     id: u64,
-    child: Child,
+    child: ManagedProcess,
     kind: ChildKind,
     label: String,
     last_output: String,
+    close_request: Option<fs::File>,
+    stop: ChildStopLifecycle,
 }
 
 #[derive(Clone)]
@@ -651,6 +732,8 @@ struct ConnectDeviceModal {
     name: String,
     addr: String,
     password: Secret,
+    request_control: bool,
+    clipboard: bool,
     show_password: bool,
     remember_password: bool,
     focus_requested: bool,
@@ -664,6 +747,41 @@ enum Modal {
     Confirm(ConfirmState),
 }
 
+/// 「系统权限」卡片读取到的一份权限快照（macOS）。
+#[derive(Debug, Clone)]
+struct PermissionSnapshot {
+    screen_capture: String,
+    input_injection: String,
+    all_granted: bool,
+}
+
+impl PermissionSnapshot {
+    fn from_json(text: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+        Some(Self {
+            screen_capture: value.get("screen_capture")?.as_str()?.to_owned(),
+            input_injection: value.get("input_injection")?.as_str()?.to_owned(),
+            all_granted: value.get("all_granted")?.as_bool()?,
+        })
+    }
+
+    fn label(value: &str) -> &'static str {
+        match value {
+            "granted" => "已授权",
+            "missing" => "未授权",
+            _ => "无需授权",
+        }
+    }
+
+    fn tone(value: &str) -> StatusPill {
+        match value {
+            "granted" => StatusPill::Success,
+            "missing" => StatusPill::Danger,
+            _ => StatusPill::Neutral,
+        }
+    }
+}
+
 struct ManagerApp {
     page: Page,
     store: RelayProfileStore,
@@ -674,6 +792,9 @@ struct ManagerApp {
     host_profile: PathBuf,
     background_running: bool,
     startup_enabled: bool,
+    permissions: Option<PermissionSnapshot>,
+    permissions_note: String,
+    permissions_attempted: bool,
     host_busy: bool,
     local_ip: String,
     local_ipv6: Option<String>,
@@ -749,6 +870,9 @@ impl ManagerApp {
             host_profile: config_path.with_file_name("dfy-host.toml"),
             background_running: false,
             startup_enabled: false,
+            permissions: None,
+            permissions_note: String::new(),
+            permissions_attempted: false,
             host_busy: false,
             local_ip: detect_local_lan_ip(),
             local_ipv6: detect_global_ipv6(),
@@ -921,20 +1045,36 @@ impl ManagerApp {
 
     fn poll_children(&mut self) {
         let mut exited = Vec::new();
+        let now = Instant::now();
         for child in &mut self.children {
-            if let Ok(Some(status)) = child.child.try_wait() {
-                exited.push((
-                    child.id,
-                    child.kind.clone(),
-                    child.label.clone(),
-                    child.last_output.clone(),
-                    status.code(),
-                ));
+            match child.child.try_wait() {
+                Ok(Some(status)) => {
+                    child.stop.mark_exited();
+                    exited.push((
+                        child.id,
+                        child.kind.clone(),
+                        child.label.clone(),
+                        child.last_output.clone(),
+                        status.code(),
+                        child.stop.force_sent,
+                    ));
+                }
+                Ok(None) if child.stop.force_due(now) => {
+                    if child.child.kill().is_ok() {
+                        child.stop.mark_force_sent();
+                    }
+                }
+                Err(_) if child.stop.force_due(now) => {
+                    if child.child.kill().is_ok() {
+                        child.stop.mark_force_sent();
+                    }
+                }
+                Ok(None) | Err(_) => {}
             }
         }
         self.children
             .retain(|child| !exited.iter().any(|(id, ..)| *id == child.id));
-        for (_, kind, label, output, code) in exited {
+        for (_, kind, label, output, code, forced) in exited {
             if let ChildKind::Viewer {
                 device_id: Some(id),
             } = &kind
@@ -943,13 +1083,18 @@ impl ManagerApp {
                     self.set_status(format!("更新最近使用时间失败：{err}"), true);
                 }
             }
-            let exit = code.map_or_else(|| "信号终止".to_string(), |code| format!("退出码 {code}"));
-            let detail = if output.is_empty() {
-                format!("{label} 已{exit}")
+            let detail = if forced {
+                format!("{label} 未在限定时间内关闭，已强制停止")
             } else {
-                format!("{label} 已{exit}：{output}")
+                let exit =
+                    code.map_or_else(|| "信号终止".to_string(), |code| format!("退出码 {code}"));
+                if output.is_empty() {
+                    format!("{label} 已{exit}")
+                } else {
+                    format!("{label} 已{exit}：{output}")
+                }
             };
-            self.set_status(detail, code != Some(0));
+            self.set_status(detail, forced || code != Some(0));
         }
     }
 
@@ -1262,6 +1407,9 @@ impl ManagerApp {
     }
 
     fn connect_form(&mut self) {
+        // A control request applies to this submission only, including validation or launch failure.
+        let request_control = self.connect.take_control_request();
+        let clipboard = self.connect.take_clipboard_request();
         let addr = match normalize_addr(&self.connect.addr) {
             Ok(addr) => addr,
             Err(err) => {
@@ -1280,7 +1428,8 @@ impl ManagerApp {
             use_relay: self.connect.use_relay,
             relay_tag: self.connect.relay_tag.trim().to_string(),
             fingerprint: self.connect.fingerprint.trim().to_string(),
-            clipboard: self.connect.clipboard,
+            clipboard,
+            request_control,
             device_id: None,
         };
         match self.launch_viewer(request.clone(), &password) {
@@ -1335,7 +1484,9 @@ impl ManagerApp {
         if entry.credential.is_some() {
             match load_device_password(&entry) {
                 Ok(password) => {
-                    if let Err(err) = self.connect_saved_with_password(&id, &password, true) {
+                    if let Err(err) =
+                        self.connect_saved_with_password(&id, &password, true, false, false)
+                    {
                         self.set_status(err.to_string(), true);
                     }
                 }
@@ -1345,6 +1496,8 @@ impl ManagerApp {
                         name: entry.name,
                         addr: entry.addr,
                         password: Secret::default(),
+                        request_control: false,
+                        clipboard: false,
                         show_password: false,
                         remember_password: true,
                         focus_requested: false,
@@ -1359,6 +1512,8 @@ impl ManagerApp {
             name: entry.name,
             addr: entry.addr,
             password: Secret::default(),
+            request_control: false,
+            clipboard: false,
             show_password: false,
             remember_password: true,
             focus_requested: false,
@@ -1370,6 +1525,8 @@ impl ManagerApp {
         device_id: &str,
         password: &str,
         remember_password: bool,
+        request_control: bool,
+        clipboard: bool,
     ) -> Result<()> {
         let mut entry = self
             .book
@@ -1377,15 +1534,7 @@ impl ManagerApp {
             .cloned()
             .context("设备已不存在，请刷新列表")?;
         self.launch_viewer(
-            ViewerRequest {
-                label: entry.name.clone(),
-                addr: entry.addr.clone(),
-                use_relay: entry.use_relay,
-                relay_tag: entry.relay_tag.clone(),
-                fingerprint: entry.fingerprint.clone(),
-                clipboard: self.connect.clipboard,
-                device_id: Some(entry.id.clone()),
-            },
+            Self::saved_device_viewer_request(&entry, request_control, clipboard),
             password,
         )?;
         if remember_password && entry.credential.is_none() {
@@ -1394,6 +1543,23 @@ impl ManagerApp {
             self.book.save()?;
         }
         Ok(())
+    }
+
+    fn saved_device_viewer_request(
+        entry: &DeviceEntry,
+        request_control: bool,
+        clipboard: bool,
+    ) -> ViewerRequest {
+        ViewerRequest {
+            label: entry.name.clone(),
+            addr: entry.addr.clone(),
+            use_relay: entry.use_relay,
+            relay_tag: entry.relay_tag.clone(),
+            fingerprint: entry.fingerprint.clone(),
+            clipboard,
+            request_control,
+            device_id: Some(entry.id.clone()),
+        }
     }
 
     fn launch_viewer(&mut self, request: ViewerRequest, password: &str) -> Result<()> {
@@ -1518,50 +1684,74 @@ impl ManagerApp {
 
     fn spawn_dfy(
         &mut self,
-        mut command: Command,
+        mut command: DfyCommand,
         password: &str,
         kind: ChildKind,
         label: &str,
     ) -> Result<()> {
         validate_password(password)?;
-        configure_command(&mut command);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("启动 {} 失败", self.dfy_path.display()))?;
+        #[cfg(windows)]
+        let (mut child, mut child_stdin, child_stderr, close_request) = {
+            let with_close_channel = matches!(&kind, ChildKind::Viewer { .. });
+            if with_close_channel {
+                add_manager_viewer_lifetime_args(&mut command);
+            }
+            let spawned = windows_spawn::spawn(&command, with_close_channel)
+                .with_context(|| format!("启动 {} 失败", command.program.display()))?;
+            (
+                spawned.child,
+                Box::new(spawned.stdin) as Box<dyn Write + Send>,
+                Box::new(spawned.stderr) as Box<dyn io::Read + Send>,
+                spawned.close_request,
+            )
+        };
+        #[cfg(not(windows))]
+        let (mut child, mut child_stdin, child_stderr, close_request) = {
+            let mut process = Command::new(&command.program);
+            process
+                .args(&command.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            configure_command(&mut process);
+            let mut child = spawn_command(&mut process)
+                .with_context(|| format!("启动 {} 失败", command.program.display()))?;
+            let stdin = child.stdin.take().context("无法打开口令输入管道")?;
+            let stderr = child.stderr.take().context("无法打开错误输出管道")?;
+            (
+                child,
+                Box::new(stdin) as Box<dyn Write + Send>,
+                Box::new(stderr) as Box<dyn io::Read + Send>,
+                None,
+            )
+        };
         let id = self.next_child_id;
         self.next_child_id = self.next_child_id.saturating_add(1);
         let input = Zeroizing::new(format!("{password}\n"));
-        let write_result = child
-            .stdin
-            .take()
-            .context("无法打开口令输入管道")?
-            .write_all(input.as_bytes());
+        let write_result = child_stdin.write_all(input.as_bytes());
+        drop(child_stdin);
         if let Err(err) = write_result {
             let _ = child.kill();
             let _ = child.wait();
             bail!("写入会话口令失败：{err}");
         }
-        if let Some(stderr) = child.stderr.take() {
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let reader = io::BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    if tx.send(ManagerEvent::ChildOutput { id, line }).is_err() {
-                        break;
-                    }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let reader = io::BufReader::new(child_stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx.send(ManagerEvent::ChildOutput { id, line }).is_err() {
+                    break;
                 }
-            });
-        }
+            }
+        });
         self.children.push(ManagedChild {
             id,
             child,
             kind,
             label: label.to_string(),
             last_output: String::new(),
+            close_request,
+            stop: ChildStopLifecycle::default(),
         });
         Ok(())
     }
@@ -1580,6 +1770,42 @@ impl ManagerApp {
     }
 
     fn stop_child(&mut self, id: u64) {
+        let mut force_immediately = false;
+        let mut closing_label = None;
+        if let Some(child) = self.children.iter_mut().find(|child| child.id == id) {
+            if matches!(&child.kind, ChildKind::Viewer { .. }) {
+                if child.stop.requested_at.is_some() || child.stop.exited {
+                    return;
+                }
+                if matches!(child.child.try_wait(), Ok(Some(_))) {
+                    child.stop.mark_exited();
+                    return;
+                }
+                if child.close_request.is_some() {
+                    if !child.stop.request(Instant::now()) {
+                        return;
+                    }
+                    if let Some(mut request) = child.close_request.take() {
+                        let _ = write_viewer_close_request(&mut request);
+                    }
+                    closing_label = Some(child.label.clone());
+                } else {
+                    // Non-Windows Manager builds do not have the inherited close pipe;
+                    // preserve their previous immediate-stop behavior.
+                    force_immediately = true;
+                }
+            } else {
+                force_immediately = true;
+            }
+        }
+        if force_immediately {
+            self.force_stop_child(id);
+        } else if let Some(label) = closing_label {
+            self.set_status(format!("{label} 正在关闭…"), false);
+        }
+    }
+
+    fn force_stop_child(&mut self, id: u64) {
         if let Some(index) = self.children.iter().position(|child| child.id == id) {
             let mut child = self.children.remove(index);
             let label = child.label.clone();
@@ -1605,6 +1831,31 @@ impl ManagerApp {
         for id in ids {
             self.stop_child(id);
         }
+        let deadline = Instant::now() + VIEWER_CLOSE_GRACE;
+        loop {
+            let mut all_exited = true;
+            for child in &mut self.children {
+                if matches!(child.child.try_wait(), Ok(None) | Err(_)) {
+                    all_exited = false;
+                    if Instant::now() >= deadline {
+                        if child.child.kill().is_ok() {
+                            child.stop.mark_force_sent();
+                        }
+                    }
+                }
+            }
+            if all_exited || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for child in &mut self.children {
+            if matches!(child.child.try_wait(), Ok(None) | Err(_)) {
+                let _ = child.child.kill();
+            }
+            let _ = child.child.wait();
+        }
+        self.children.clear();
         self.agent.password.clear();
         self.connect.password.clear();
     }
@@ -1655,12 +1906,20 @@ struct AgentRequest {
     virtual_spec: VirtualDisplaySpec,
 }
 
+fn quick_connect_route_ready(use_relay: bool, has_selected_relay: bool) -> bool {
+    !use_relay || has_selected_relay
+}
+
+fn quick_connect_should_submit(route_ready: bool, clicked: bool, enter: bool) -> bool {
+    route_ready && (clicked || enter)
+}
+
 fn view_command(
     dfy: &Path,
     request: &ViewerRequest,
     relay_config: &Path,
     relay_id: Option<&str>,
-) -> Result<Command> {
+) -> Result<DfyCommand> {
     let addr = normalize_addr(&request.addr)?;
     if !request.fingerprint.is_empty() {
         validate_fingerprint(&request.fingerprint)?;
@@ -1671,8 +1930,11 @@ fn view_command(
             bail!("没有可用的中继档案");
         }
     }
-    let mut command = Command::new(dfy);
-    command.args(["view", "--ui", "--control", "--password-stdin"]);
+    let mut command = DfyCommand::new(dfy);
+    command.args(["view", "--ui", "--password-stdin"]);
+    if request.request_control {
+        command.arg("--control");
+    }
     command.arg("--addr").arg(addr);
     if request.clipboard {
         command.arg("--clipboard");
@@ -1699,14 +1961,14 @@ fn agent_command(
     request: &AgentRequest,
     relay_config: &Path,
     relay_id: Option<&str>,
-) -> Result<Command> {
+) -> Result<DfyCommand> {
     if request.use_relay {
         validate_relay_tag(&request.relay_tag)?;
         if relay_id.is_none() {
             bail!("没有可用的中继档案");
         }
     }
-    let mut command = Command::new(dfy);
+    let mut command = DfyCommand::new(dfy);
     command.args(["agent", "--password-stdin"]);
     command.arg("--host").arg(&request.host);
     command.arg("--port").arg(request.port.to_string());
@@ -1846,7 +2108,7 @@ fn save_host_profile(dfy: &Path, config: &Path, options: &HostStartOptions) -> R
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().context("保存后台 Host 配置失败")?;
+    let mut child = spawn_command(&mut command).context("保存后台 Host 配置失败")?;
     let input = Zeroizing::new(format!("{}\n", options.password.get()));
     if let Err(err) = child
         .stdin
@@ -1872,7 +2134,7 @@ fn run_host_action(dfy: &Path, config: &Path, action: &[&str]) -> Result<()> {
     let mut command = Command::new(dfy);
     command.args(["host", "--config"]).arg(config).args(action);
     configure_command(&mut command);
-    let output = command.output().context("执行后台 Host 命令失败")?;
+    let output = command_output(&mut command).context("执行后台 Host 命令失败")?;
     if !output.status.success() {
         let detail = if output.stderr.is_empty() {
             String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -1891,7 +2153,7 @@ fn host_status(dfy: &Path, config: &Path) -> Result<HostStatusSnapshot> {
         .arg(config)
         .args(["status", "--json"]);
     configure_command(&mut command);
-    let output = command.output().context("读取后台 Host 状态失败")?;
+    let output = command_output(&mut command).context("读取后台 Host 状态失败")?;
     if !output.status.success() {
         bail!("读取后台 Host 状态失败");
     }
@@ -1943,6 +2205,23 @@ fn configure_command(command: &mut Command) {
     }
     #[cfg(not(windows))]
     let _ = command;
+}
+
+fn spawn_command(command: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(windows)]
+    let _spawn_guard = windows_spawn::process_spawn_lock()?;
+    command.spawn()
+}
+
+fn command_output(command: &mut Command) -> io::Result<std::process::Output> {
+    // `wait_with_output` only returns captured bytes when the child's stdio is
+    // piped; without this the Host status query silently parsed empty output and
+    // the UI showed "EOF while parsing a value at line 1 column 0".
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_command(command)?.wait_with_output()
 }
 
 fn validate_password(password: &str) -> Result<()> {
@@ -2329,32 +2608,6 @@ impl eframe::App for ManagerApp {
         self.draw_navigation(ctx);
         let narrow = ctx.screen_rect().width() < 900.0;
         let horizontal_margin = if narrow { 18.0 } else { 30.0 };
-        CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(COLOR_BG)
-                    .inner_margin(Margin::symmetric(horizontal_margin, 24.0)),
-            )
-            .show(ctx, |ui| {
-                let content_width = ui.available_width().min(CONTENT_MAX_WIDTH);
-                let side_margin = ((ui.available_width() - content_width) / 2.0).max(0.0);
-                ui.horizontal_top(|ui| {
-                    ui.add_space(side_margin);
-                    ui.vertical(|ui| {
-                        ui.set_width(content_width);
-                        ScrollArea::vertical()
-                            .id_source("manager-page-scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| match self.page {
-                                Page::Devices => self.ui_devices(ui),
-                                Page::Agent => self.ui_agent(ui),
-                                Page::Relays => self.ui_relays(ui),
-                                Page::Displays => self.ui_displays(ui),
-                                Page::Diagnostics => self.ui_diagnostics(ui),
-                            });
-                    });
-                });
-            });
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::none()
@@ -2397,6 +2650,42 @@ impl eframe::App for ManagerApp {
                             .small()
                             .color(COLOR_FAINT),
                     );
+                });
+            });
+        CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(COLOR_BG)
+                    .inner_margin(Margin::symmetric(horizontal_margin, 24.0)),
+            )
+            .show(ctx, |ui| {
+                let content_width = ui.available_width().min(CONTENT_MAX_WIDTH);
+                let side_margin = ((ui.available_width() - content_width) / 2.0).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(side_margin);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_width);
+                        if self.page == Page::Devices {
+                            let scroll_height = (ui.available_height() - 72.0).max(0.0);
+                            ScrollArea::vertical()
+                                .id_source("manager-page-scroll")
+                                .max_height(scroll_height)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.ui_devices(ui));
+                            self.quick_connect_action_bar(ui);
+                        } else {
+                            ScrollArea::vertical()
+                                .id_source("manager-page-scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| match self.page {
+                                    Page::Agent => self.ui_agent(ui),
+                                    Page::Relays => self.ui_relays(ui),
+                                    Page::Displays => self.ui_displays(ui),
+                                    Page::Diagnostics => self.ui_diagnostics(ui),
+                                    Page::Devices => unreachable!(),
+                                });
+                        }
+                    });
                 });
             });
         self.draw_modal(ctx);
@@ -2553,20 +2842,36 @@ impl ManagerApp {
     }
 
     fn ui_devices(&mut self, ui: &mut egui::Ui) {
-        page_header(
-            ui,
-            "远程连接",
-            "连接设备",
-            "连接一次即可保存设备与口令；下次直接一键重连，也可粘贴“地址 会话口令”。",
+        ui.label(RichText::new("快速连接").size(24.0).strong());
+        ui.label(
+            RichText::new("默认仅查看；中继备用时先直连，失败再走中继。")
+                .small()
+                .color(COLOR_MUTED),
         );
+        ui.add_space(8.0);
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("快速连接").size(17.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    status_pill(ui, "支持直接粘贴“地址 密码”", StatusPill::Accent);
-                });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("连接方式");
+                ui.selectable_value(&mut self.connect.use_relay, false, "直接连接");
+                ui.selectable_value(&mut self.connect.use_relay, true, "中继备用");
+                if self.connect.use_relay {
+                    if let Some(name) = self.store.current_display() {
+                        ui.label(
+                            RichText::new(format!("· {name}"))
+                                .small()
+                                .color(COLOR_MUTED),
+                        );
+                    }
+                }
             });
-            ui.add_space(14.0);
+            let route_ready =
+                quick_connect_route_ready(self.connect.use_relay, self.store.selected().is_some());
+            ui.horizontal_wrapped(|ui| {
+                ui.label("会话权限");
+                ui.selectable_value(&mut self.connect.request_control, false, "仅查看");
+                ui.selectable_value(&mut self.connect.request_control, true, "请求键鼠控制");
+                ui.checkbox(&mut self.connect.clipboard, "请求剪贴板同步");
+            });
             let mut submit_connect = false;
             form_grid(ui, "quick-connect", |ui| {
                 grid_label(ui, "主机地址", "connect-addr", |ui, width| {
@@ -2614,8 +2919,19 @@ impl ManagerApp {
                         }
                     });
                 });
+                if self.connect.use_relay {
+                    grid_label(ui, "中继码", "connect-tag", |ui, width| {
+                        ui.add_sized(
+                            [width, 0.0],
+                            egui::TextEdit::singleline(&mut self.connect.relay_tag)
+                                .hint_text("对方提供的 32 位会合码"),
+                        );
+                    });
+                }
             });
-            ui.add_space(16.0);
+            if quick_connect_should_submit(route_ready, false, submit_connect) {
+                self.connect_form();
+            }
             ui.add_space(10.0);
             ui.checkbox(
                 &mut self.connect.remember_password,
@@ -2630,13 +2946,6 @@ impl ManagerApp {
                 .color(COLOR_MUTED),
             );
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_sized([128.0, 38.0], primary_button("连接"))
-                    .clicked()
-                    || submit_connect
-                {
-                    self.connect_form();
-                }
                 if ui.button("保存为新设备").clicked() {
                     self.set_modal(Modal::Device(DeviceForm {
                         name: self.connect.name.clone(),
@@ -2656,7 +2965,7 @@ impl ManagerApp {
             });
             ui.add_space(10.0);
             egui::CollapsingHeader::new("更多连接选项（备注、中继、证书指纹）")
-                .default_open(self.connect.use_relay || !self.connect.fingerprint.is_empty())
+                .default_open(!self.connect.fingerprint.is_empty())
                 .show(ui, |ui| {
                     ui.add_space(8.0);
                     form_grid(ui, "quick-connect-extra", |ui| {
@@ -2666,17 +2975,7 @@ impl ManagerApp {
                                 egui::TextEdit::singleline(&mut self.connect.name),
                             );
                         });
-                        grid_label(ui, "中继会合 tag", "connect-tag", |ui, width| {
-                            ui.add_enabled(
-                                self.connect.use_relay,
-                                egui::TextEdit::singleline(&mut self.connect.relay_tag)
-                                    .desired_width(width)
-                                    .hint_text("使用中继时填写 32 位 hex"),
-                            );
-                        });
-                        ui.label("使用当前中继");
-                        ui.checkbox(&mut self.connect.use_relay, "");
-                        ui.end_row();
+
                         grid_label(
                             ui,
                             "证书指纹（可选）",
@@ -2689,23 +2988,9 @@ impl ManagerApp {
                                 );
                             },
                         );
-                        ui.label("剪贴板同步");
-                        ui.checkbox(&mut self.connect.clipboard, "需对端授权");
                         ui.end_row();
                     });
                 });
-            if self.connect.use_relay {
-                ui.add_space(10.0);
-                info_callout(
-                    ui,
-                    "当前中继",
-                    &self
-                        .store
-                        .current_display()
-                        .unwrap_or_else(|| "尚未配置中继".into()),
-                    false,
-                );
-            }
         });
 
         ui.add_space(26.0);
@@ -2761,6 +3046,50 @@ impl ManagerApp {
         for entry in entries {
             self.device_row(ui, &entry);
         }
+    }
+
+    fn quick_connect_action_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(5.0);
+        ui.separator();
+        ui.add_space(4.0);
+        let route_ready =
+            quick_connect_route_ready(self.connect.use_relay, self.store.selected().is_some());
+        ui.horizontal_wrapped(|ui| {
+            let connect_clicked = ui
+                .add_enabled_ui(route_ready, |ui| {
+                    ui.add_sized([128.0, 38.0], primary_button("连接"))
+                })
+                .inner
+                .clicked();
+            ui.vertical(|ui| {
+                if route_ready {
+                    ui.label(
+                        RichText::new(if self.connect.request_control {
+                            "本次请求键鼠控制"
+                        } else {
+                            "仅查看"
+                        })
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new("对方需单独批准；剪贴板按本次选择。")
+                            .small()
+                            .color(COLOR_MUTED),
+                    );
+                } else {
+                    ui.label(RichText::new("尚未配置中继").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("配置并选择中继后才能连接。");
+                        if ui.link("管理中继").clicked() {
+                            self.page = Page::Relays;
+                        }
+                    });
+                }
+            });
+            if quick_connect_should_submit(route_ready, connect_clicked, false) {
+                self.connect_form();
+            }
+        });
     }
 
     fn device_row(&mut self, ui: &mut egui::Ui, entry: &DeviceEntry) {
@@ -2847,6 +3176,9 @@ impl ManagerApp {
     }
 
     fn ui_agent(&mut self, ui: &mut egui::Ui) {
+        if !self.permissions_attempted {
+            self.refresh_permissions();
+        }
         page_header(
             ui,
             "被控端",
@@ -3147,6 +3479,17 @@ impl ManagerApp {
                         Ok(options) => {
                             self.stop_agent();
                             self.queue_host_operation(HostOperation::Start(options));
+                            if cfg!(target_os = "macos") {
+                                // 与 UU 远程一致：开启被控时若系统权限缺失，立刻弹出授权提示，
+                                // 用户点「打开系统设置」勾选后重启被控端即可。
+                                let input_missing = self
+                                    .permissions
+                                    .as_ref()
+                                    .is_some_and(|snapshot| snapshot.input_injection == "missing");
+                                if input_missing {
+                                    self.request_permissions();
+                                }
+                            }
                         }
                         Err(err) => self.set_status(err.to_string(), true),
                     }
@@ -3156,6 +3499,120 @@ impl ManagerApp {
                 }
             });
         });
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("系统权限").size(17.0).strong());
+                if let Some(snapshot) = &self.permissions {
+                    if snapshot.all_granted {
+                        status_pill(ui, "权限齐全", StatusPill::Success);
+                    } else {
+                        status_pill(ui, "需要授权", StatusPill::Warning);
+                    }
+                } else {
+                    status_pill(ui, "未检查", StatusPill::Neutral);
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "macOS 要求单独允许「录屏与系统录音」和「辅助功能」：前者缺失会黑屏，后者缺失会出现“能看不能动”。",
+                )
+                .color(COLOR_MUTED),
+            );
+            ui.add_space(8.0);
+            if let Some(snapshot) = &self.permissions {
+                egui::Grid::new("permission_status_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("画面采集（屏幕录制）");
+                        status_pill(
+                            ui,
+                            PermissionSnapshot::label(&snapshot.screen_capture),
+                            PermissionSnapshot::tone(&snapshot.screen_capture),
+                        );
+                        ui.end_row();
+                        ui.label("键鼠控制（辅助功能）");
+                        status_pill(
+                            ui,
+                            PermissionSnapshot::label(&snapshot.input_injection),
+                            PermissionSnapshot::tone(&snapshot.input_injection),
+                        );
+                        ui.end_row();
+                    });
+            } else {
+                ui.label(RichText::new("尚未读取系统权限状态。").color(COLOR_MUTED));
+            }
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("重新检查").clicked() {
+                    self.refresh_permissions();
+                }
+                if cfg!(target_os = "macos") && ui.add(primary_button("去开启权限")).clicked() {
+                    self.request_permissions();
+                }
+            });
+            if !self.permissions_note.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&self.permissions_note).color(COLOR_MUTED));
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("授权后必须退出并重新启动被控端才会生效。")
+                    .small()
+                    .color(COLOR_FAINT),
+            );
+        });
+    }
+
+/// 运行 `dfy permissions …` 并取回标准输出。
+fn run_permissions_cli(dfy: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new(dfy)
+        .args(args)
+        .output()
+        .with_context(|| format!("运行 {} permissions 失败", dfy.display()))?;
+    if !output.status.success() {
+        bail!("dfy permissions 退出码 {:?}", output.status.code());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+    /// 读取 macOS 系统权限状态（其它平台显示为无需授权）。
+    fn refresh_permissions(&mut self) {
+        self.permissions_attempted = true;
+        if !cfg!(target_os = "macos") {
+            self.permissions = None;
+            self.permissions_note = "当前系统不需要屏幕录制或辅助功能授权。".to_owned();
+            return;
+        }
+        match Self::run_permissions_cli(&self.dfy_path, &["permissions", "--json"]) {
+            Ok(text) => match PermissionSnapshot::from_json(&text) {
+                Some(snapshot) => {
+                    self.permissions = Some(snapshot);
+                    self.permissions_note.clear();
+                }
+                None => {
+                    self.permissions = None;
+                    self.permissions_note = format!("无法解析权限输出：{}", text);
+                }
+            },
+            Err(error) => {
+                self.permissions = None;
+                self.permissions_note = format!("读取系统权限失败：{error:#}");
+            }
+        }
+    }
+
+    /// 触发系统授权面板（屏幕录制弹窗 + 辅助功能面板）。
+    fn request_permissions(&mut self) {
+        match Self::run_permissions_cli(&self.dfy_path, &["permissions", "--request"]) {
+            Ok(_) => {
+                self.permissions_note = "已打开系统授权面板：请在「辅助功能」勾选大肥鱼远程，并确认「录屏与系统录音」已允许；授权后请退出并重新启动被控端。".to_owned();
+                self.refresh_permissions();
+            }
+            Err(error) => self.permissions_note = format!("打开授权面板失败：{error:#}"),
+        }
     }
 
     fn ui_relays(&mut self, ui: &mut egui::Ui) {
@@ -3817,7 +4274,7 @@ impl ManagerApp {
                 "启动远控窗口或被控端后，可在这里查看输出并停止进程。",
             );
         }
-        let children: Vec<(u64, String, String)> = self
+        let children: Vec<(u64, String, String, bool)> = self
             .children
             .iter()
             .map(|child| {
@@ -3829,14 +4286,23 @@ impl ManagerApp {
                     } else {
                         child.last_output.clone()
                     },
+                    child.stop.is_closing(),
                 )
             })
             .collect();
-        for (id, label, detail) in children {
+        for (id, label, detail, closing) in children {
             card(ui, |ui| {
                 let compact = ui.available_width() < 600.0;
                 ui.horizontal_top(|ui| {
-                    status_pill(ui, "运行中", StatusPill::Success);
+                    status_pill(
+                        ui,
+                        if closing { "关闭中" } else { "运行中" },
+                        if closing {
+                            StatusPill::Warning
+                        } else {
+                            StatusPill::Success
+                        },
+                    );
                     ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(label).strong());
@@ -3846,7 +4312,17 @@ impl ManagerApp {
                     });
                     if !compact {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("停止").clicked() {
+                            if ui
+                                .add_enabled(
+                                    !closing,
+                                    egui::Button::new(if closing {
+                                        "正在关闭…"
+                                    } else {
+                                        "停止"
+                                    }),
+                                )
+                                .clicked()
+                            {
                                 self.stop_child(id);
                             }
                         });
@@ -3854,7 +4330,13 @@ impl ManagerApp {
                 });
                 if compact {
                     ui.add_space(10.0);
-                    if ui.button("停止").clicked() {
+                    if ui
+                        .add_enabled(
+                            !closing,
+                            egui::Button::new(if closing { "正在关闭…" } else { "停止" }),
+                        )
+                        .clicked()
+                    {
                         self.stop_child(id);
                     }
                 }
@@ -4015,6 +4497,17 @@ impl ManagerApp {
                                 state.show_password = !state.show_password;
                             }
                         });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("会话权限");
+                            ui.selectable_value(&mut state.request_control, false, "仅查看");
+                            ui.selectable_value(&mut state.request_control, true, "请求键鼠控制");
+                        });
+                        ui.checkbox(&mut state.clipboard, "请求剪贴板同步");
+                        ui.label(
+                            RichText::new("控制与剪贴板均需对端单独授权。")
+                                .small()
+                                .color(COLOR_MUTED),
+                        );
                         ui.checkbox(&mut state.remember_password, "保存会话口令，下次一键连接");
                         if let Some(error) = &self.modal_error {
                             ui.add_space(12.0);
@@ -4029,10 +4522,14 @@ impl ManagerApp {
                             }
                             if ui.add(primary_button("连接")).clicked() || submit {
                                 let pw = Zeroizing::new(state.password.get().to_string());
+                                let request_control = std::mem::take(&mut state.request_control);
+                                let clipboard = std::mem::take(&mut state.clipboard);
                                 match self.connect_saved_with_password(
                                     &state.device_id,
                                     &pw,
                                     state.remember_password,
+                                    request_control,
+                                    clipboard,
                                 ) {
                                     Ok(()) => keep_open = false,
                                     Err(err) => self.set_status(err.to_string(), true),
@@ -4586,6 +5083,22 @@ fn install_fonts(ctx: &egui::Context, custom: Option<PathBuf>) {
             break;
         }
     }
+    if cjk_font.is_none() {
+        // No system CJK font found (typical for a minimal Linux install without
+        // fonts-noto-cjk). Fall back to the bundled Noto Sans SC subset: append it
+        // so the Latin primary font keeps precedence and CJK glyphs still resolve.
+        const BUNDLED_UI_FONT: &[u8] = include_bytes!("../../../assets/dfy-ui-sans.ttf");
+        let name = "dfy-ui-sans-bundled".to_string();
+        fonts
+            .font_data
+            .insert(name.clone(), egui::FontData::from_static(BUNDLED_UI_FONT));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push(name.clone());
+        cjk_font = Some(name);
+    }
     for path in [
         PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
         PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
@@ -4651,6 +5164,93 @@ fn load_icon() -> IconData {
     }
 }
 
+/// Headless host mode used by the login item (LaunchAgent / Task Scheduler).
+///
+/// It reads the saved host profile, spawns `dfy agent` as a child and stays alive
+/// until the login item is stopped. Running as the *app bundle's main executable*
+/// matters on macOS: the child inherits the bundle's TCC identity, so the
+/// Accessibility grant the user gave to the app also applies to the agent.
+fn run_host_only(args: &Args, config: &Path) -> Result<()> {
+    use std::io::Write as _;
+
+    let Some((profile, secret)) = load_saved_host_profile(config)? else {
+        bail!(
+            "还没有保存过后台被控端配置（{}）；请先在「被控端」页保存并启动一次",
+            config.display()
+        );
+    };
+    let dfy = resolve_dfy_path(args.dfy.clone());
+    let request = AgentRequest {
+        host: profile.host.clone(),
+        port: profile.port,
+        allow_input: profile.allow_input,
+        allow_clipboard: profile.allow_clipboard,
+        audio_out: profile.audio_out,
+        use_relay: profile.use_relay,
+        relay_tag: profile.relay_tag.clone(),
+        virtual_displays: profile.virtual_displays,
+        virtual_monitor: profile.virtual_monitor,
+        virtual_spec: profile.virtual_spec(),
+    };
+    let relay_id = if profile.use_relay {
+        Some(profile.relay_id.as_str())
+    } else {
+        None
+    };
+    let spec = agent_command(&dfy, &request, &profile.relay_config, relay_id)?;
+    let mut command = Command::new(&spec.program);
+    command.args(&spec.args);
+    configure_command(&mut command);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let mut child =
+        spawn_command(&mut command).with_context(|| format!("启动被控端失败：{}", dfy.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let line = format!("{}\n", secret.get());
+        if stdin.write_all(line.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("写入会话口令失败");
+        }
+    }
+    tracing::info!(port = request.port, "后台被控端已启动（无界面模式）");
+    #[cfg(unix)]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("创建后台运行时常失败")?;
+        runtime.block_on(async {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .context("注册 SIGTERM 处理失败")?;
+            loop {
+                if let Some(status) = child.try_wait().context("等待被控端退出失败")? {
+                    bail!("被控端进程已退出（{status}）");
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                    _ = terminate.recv() => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(());
+                    }
+                }
+            }
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let status = child.wait().context("等待被控端退出失败")?;
+        if !status.success() {
+            bail!("被控端进程已退出（{status}）");
+        }
+    }
+    Ok(())
+}
+
 fn main() -> eframe::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -4662,6 +5262,13 @@ fn main() -> eframe::Result<()> {
         std::env::args_os(),
         cfg!(target_os = "macos"),
     ));
+    if let Some(config) = args.host_only.clone() {
+        if let Err(error) = run_host_only(&args, &config) {
+            eprintln!("dfy-manager --host-only 失败：{error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let font = args.font.clone();
     let app = ManagerApp::new(args);
     let options = eframe::NativeOptions {
@@ -4693,6 +5300,64 @@ mod tests {
             std::process::id(),
             random_suffix(6)
         ))
+    }
+
+    #[test]
+    fn viewer_stop_sends_one_request_and_real_exit_avoids_fallback() {
+        let start = Instant::now();
+        let mut state = ChildStopLifecycle::default();
+        assert!(state.request(start));
+        assert!(!state.request(start + Duration::from_millis(1)));
+        assert!(!state.force_due(start + VIEWER_CLOSE_GRACE - Duration::from_millis(1)));
+        state.mark_exited();
+        assert!(!state.force_due(start + VIEWER_CLOSE_GRACE));
+    }
+
+    #[test]
+    fn unresponsive_viewer_reaches_one_bounded_force_stop() {
+        let start = Instant::now();
+        let mut state = ChildStopLifecycle::default();
+        assert!(state.request(start));
+        assert!(!state.force_due(start + VIEWER_CLOSE_GRACE - Duration::from_millis(1)));
+        assert!(state.force_due(start + VIEWER_CLOSE_GRACE));
+        state.mark_force_sent();
+        assert!(!state.force_due(start + VIEWER_CLOSE_GRACE + Duration::from_secs(1)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_output_captures_child_stdout() {
+        // Regression: `spawn` + `wait_with_output` without `Stdio::piped` returned
+        // an empty stdout, so the Host status query failed with a bare serde EOF
+        // error on the first launch of a fresh profile.
+        let mut command = Command::new("cmd.exe");
+        command.args(["/C", "echo", "dfy-manager-status-probe"]);
+        let output = command_output(&mut command).expect("run cmd.exe");
+        assert!(output.status.success(), "cmd.exe failed: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("dfy-manager-status-probe"),
+            "child stdout was not captured: {:?}",
+            output.stdout
+        );
+    }
+
+    #[test]
+    fn manager_viewer_gets_private_close_channel_and_interactive_lifetime_flags() {
+        let mut command = DfyCommand::new(Path::new("dfy"));
+        add_manager_viewer_lifetime_args(&mut command);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--manager-close-channel", "--until-closed"]);
+    }
+
+    #[test]
+    fn close_request_frame_is_distinct_from_password_stdin() {
+        let mut framed_control = Vec::new();
+        write_viewer_close_request(&mut framed_control).expect("write private close frame");
+        assert_eq!(framed_control, [VIEWER_CLOSE_FRAME]);
+        assert!(!framed_control.starts_with(b"password\n"));
     }
 
     #[test]
@@ -4897,6 +5562,13 @@ mod tests {
     }
 
     #[test]
+    fn fresh_quick_connect_starts_view_only_with_clipboard_off() {
+        let form = ConnectForm::default();
+        assert!(!form.request_control);
+        assert!(!form.clipboard);
+    }
+
+    #[test]
     fn viewer_command_never_puts_password_in_arguments() {
         let request = ViewerRequest {
             label: "test".into(),
@@ -4904,7 +5576,8 @@ mod tests {
             use_relay: false,
             relay_tag: String::new(),
             fingerprint: String::new(),
-            clipboard: true,
+            clipboard: false,
+            request_control: false,
             device_id: None,
         };
         let command =
@@ -4914,7 +5587,8 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args.iter().any(|arg| arg == "--password-stdin"));
-        assert!(args.iter().any(|arg| arg == "--clipboard"));
+        assert!(!args.iter().any(|arg| arg == "--clipboard"));
+        assert!(!args.iter().any(|arg| arg == "--control"));
         assert!(!args.iter().any(|arg| arg == "--password"));
     }
 
@@ -4927,6 +5601,7 @@ mod tests {
             relay_tag: "ab".repeat(16),
             fingerprint: String::new(),
             clipboard: false,
+            request_control: false,
             device_id: None,
         };
         let command = view_command(
@@ -4944,7 +5619,153 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["--relay-profile", "office"]));
         assert!(args.iter().any(|arg| arg == "--auto-path"));
+        assert!(!args.iter().any(|arg| arg == "--control"));
         assert!(!args.iter().any(|arg| arg == "--relay-key"));
+    }
+
+    #[test]
+    fn session_permission_flags_are_independent_on_direct_and_relay_paths() {
+        for use_relay in [false, true] {
+            for request_control in [false, true] {
+                for clipboard in [false, true] {
+                    let request = ViewerRequest {
+                        label: "test".into(),
+                        addr: "127.0.0.1:21116".into(),
+                        use_relay,
+                        relay_tag: "ab".repeat(16),
+                        fingerprint: String::new(),
+                        clipboard,
+                        request_control,
+                        device_id: None,
+                    };
+                    let args: Vec<String> = view_command(
+                        Path::new("dfy"),
+                        &request,
+                        Path::new("relay.toml"),
+                        use_relay.then_some("office"),
+                    )
+                    .unwrap()
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                    assert_eq!(args.iter().any(|arg| arg == "--control"), request_control);
+                    assert_eq!(args.iter().any(|arg| arg == "--clipboard"), clipboard);
+                    assert_eq!(args.iter().any(|arg| arg == "--auto-path"), use_relay);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_control_is_forwarded_for_direct_and_relay_only() {
+        for use_relay in [false, true] {
+            let request = ViewerRequest {
+                label: "test".into(),
+                addr: "127.0.0.1:21116".into(),
+                use_relay,
+                relay_tag: "ab".repeat(16),
+                fingerprint: String::new(),
+                clipboard: false,
+                request_control: true,
+                device_id: None,
+            };
+            let relay_id = use_relay.then_some("office");
+            let args: Vec<String> = view_command(
+                Path::new("dfy"),
+                &request,
+                Path::new("relay.toml"),
+                relay_id,
+            )
+            .unwrap()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+            assert!(args.iter().any(|arg| arg == "--control"));
+            assert_eq!(args.iter().filter(|arg| *arg == "--clipboard").count(), 0);
+            assert_eq!(args.iter().any(|arg| arg == "--auto-path"), use_relay);
+        }
+    }
+
+    #[test]
+    fn saved_device_one_click_is_view_only_without_clipboard() {
+        let entry = DeviceEntry::new("saved".into(), "127.0.0.1:21116".into());
+        let request = ManagerApp::saved_device_viewer_request(&entry, false, false);
+        assert!(!request.request_control);
+        assert!(!request.clipboard);
+        let args: Vec<String> =
+            view_command(Path::new("dfy"), &request, Path::new("relay.toml"), None)
+                .unwrap()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+        assert!(!args.iter().any(|arg| arg == "--control"));
+        assert!(!args.iter().any(|arg| arg == "--clipboard"));
+    }
+
+    #[test]
+    fn control_opt_in_does_not_request_clipboard() {
+        let request = ViewerRequest {
+            label: "test".into(),
+            addr: "127.0.0.1:21116".into(),
+            use_relay: false,
+            relay_tag: String::new(),
+            fingerprint: String::new(),
+            clipboard: false,
+            request_control: true,
+            device_id: None,
+        };
+        let args: Vec<String> =
+            view_command(Path::new("dfy"), &request, Path::new("relay.toml"), None)
+                .unwrap()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+        assert!(args.iter().any(|arg| arg == "--control"));
+        assert!(!args.iter().any(|arg| arg == "--clipboard"));
+    }
+
+    #[test]
+    fn failed_submission_consumes_control_request_before_validation() {
+        let mut form = ConnectForm::default();
+        form.request_control = true;
+        form.clipboard = true;
+        let request_control = form.take_control_request();
+        let clipboard = form.take_clipboard_request();
+        assert!(request_control);
+        assert!(clipboard);
+        assert!(normalize_addr("").is_err());
+        assert!(!form.request_control);
+        assert!(!form.clipboard);
+        assert!(!form.take_control_request());
+        assert!(!form.take_clipboard_request());
+    }
+
+    #[test]
+    fn missing_relay_disables_choice_and_both_submit_routes() {
+        assert!(quick_connect_route_ready(false, false));
+        assert!(quick_connect_route_ready(false, true));
+        assert!(!quick_connect_route_ready(true, false));
+        assert!(quick_connect_route_ready(true, true));
+        assert!(!quick_connect_should_submit(false, true, false));
+        assert!(!quick_connect_should_submit(false, false, true));
+        assert!(quick_connect_should_submit(true, true, false));
+        assert!(quick_connect_should_submit(true, false, true));
+    }
+
+    #[test]
+    fn control_request_is_transient_and_consumed_once() {
+        let mut form = ConnectForm::default();
+        assert!(!form.request_control);
+        assert!(!form.take_control_request());
+        form.request_control = true;
+        assert!(form.take_control_request());
+        assert!(!form.take_control_request());
+        assert!(!form.request_control);
+
+        let entry = DeviceEntry::new("test".into(), "127.0.0.1:21116".into());
+        let persisted = toml::to_string(&entry).unwrap();
+        assert!(!persisted.contains("request_control"));
+        assert!(!persisted.contains("clipboard"));
     }
 
     #[test]

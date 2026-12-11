@@ -49,3 +49,5 @@ dfy-relay-profiles.toml
 # 构建/检查日志
 *.log
 deploy/relay.toml
+# driver build outputs (build-cl.bat / build.bat)
+crates/dfy-vdisplay/driver/out/

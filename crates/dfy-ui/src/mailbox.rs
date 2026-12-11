@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use crate::frame::Frame;
 use crate::stats::ConnectionStats;
+use crate::QualityControlStatus;
 
 /// 从任意线程发给 UI 事件循环的命令（`EventLoopProxy<UiCommand>` 的负载）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,12 @@ pub(crate) enum UiCommand {
     /// 调用方要求关闭（[`crate::PresenterHandle::close`]）。
     Close,
     StatsUpdated,
+    /// 画质配置/资格快照已更新（最新值覆盖，不排队）。
+    QualityUpdated,
+    QualitySendFailed,
+    QualitySentUnconfirmed,
+    SetInputPaused(bool),
+    SetInputToggleAllowed(bool),
 }
 
 /// 只保留最新一帧的邮箱（可跨线程共享）。
@@ -30,6 +37,7 @@ pub(crate) enum UiCommand {
 pub(crate) struct FrameMailbox {
     latest: Mutex<Option<Frame>>,
     stats: Mutex<Option<ConnectionStats>>,
+    quality: Mutex<Option<QualityControlStatus>>,
     window_ready: AtomicBool,
 }
 
@@ -76,6 +84,18 @@ impl FrameMailbox {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone()
+    }
+
+    /// 覆盖式写入最近一次画质配置/资格快照。
+    pub(crate) fn store_quality(&self, status: QualityControlStatus) {
+        let mut guard = self.quality.lock().unwrap_or_else(|err| err.into_inner());
+        *guard = Some(status);
+    }
+
+    /// 读取最近一次画质配置/资格快照。
+    #[must_use]
+    pub(crate) fn latest_quality(&self) -> Option<QualityControlStatus> {
+        *self.quality.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -135,5 +155,28 @@ mod tests {
         let latest = mailbox.take_latest().expect("至少保留最后一帧");
         assert_eq!(latest.byte_len(), 4);
         assert!(mailbox.take_latest().is_none());
+    }
+
+    #[test]
+    fn mailbox_keeps_only_latest_quality_status() {
+        let mailbox = FrameMailbox::new();
+        assert_eq!(mailbox.latest_quality(), None);
+
+        mailbox.store_quality(QualityControlStatus {
+            configured: Some(crate::VideoConfigSnapshot::new(1920, 1080, 60, 8000)),
+            can_request: true,
+        });
+        mailbox.store_quality(QualityControlStatus {
+            configured: None,
+            can_request: false,
+        });
+
+        assert_eq!(
+            mailbox.latest_quality(),
+            Some(QualityControlStatus {
+                configured: None,
+                can_request: false,
+            })
+        );
     }
 }

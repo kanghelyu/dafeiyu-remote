@@ -1181,16 +1181,26 @@ mod tests {
     }
 
     #[test]
-    fn backend_is_send_sync_and_degrades_without_a_driver() {
+    fn backend_is_send_sync_and_matches_driver_presence() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WinDriverBackend>();
 
         let backend = WinDriverBackend::new();
+        // Environment-dependent: on a machine with a working (test-signed lab) IddCx driver
+        // the interface is live, so exercise the live path; without it every call must
+        // degrade to a descriptive error instead of panicking.
+        if backend.is_available() {
+            backend.list().expect("a present driver must list displays");
+            backend
+                .protocol_info()
+                .expect("a present driver must report its protocol");
+            backend.reconnect().expect("reconnect must not fail");
+            return;
+        }
         // Without the driver these must be errors, not panics, and must mention the fix.
         let err = backend.list().unwrap_err().to_string();
         assert!(err.contains("device interface"), "{err}");
         assert!(backend.protocol_info().is_err());
-        assert!(!backend.is_available());
         assert_eq!(backend.capabilities(), 0);
         assert!(!backend
             .wait_for_change(0)

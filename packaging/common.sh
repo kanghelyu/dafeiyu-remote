@@ -38,6 +38,7 @@ stage_docs() {
   install -m 0644 "$root/README.md" "$root/LICENSE" "$destination/"
   install -m 0644 "$root/spec/DFYP-v1.md" "$destination/"
   install -m 0644 "$root/deploy/README.md" "$destination/relay-deployment.md"
+  install -m 0644 "$root/docs/LOCAL-MCP-DIAGNOSTICS.md" "$destination/"
 }
 
 write_build_info() {

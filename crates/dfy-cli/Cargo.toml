@@ -31,6 +31,7 @@ dfy-input = { path = "../dfy-input" }
 dfy-session = { path = "../dfy-session" }
 dfy-secrets.workspace = true
 dfy-lifecycle.workspace = true
+dfy-mcp = { path = "../dfy-mcp" }
 serde_json.workspace = true
 serde.workspace = true
 dfy-vdisplay = { path = "../dfy-vdisplay" }
@@ -58,6 +59,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -11,28 +11,41 @@ pub(crate) const MIN_CLIENT_SIZE: (f64, f64) = (640.0, 360.0);
 const BAR_MARGIN: f64 = 6.0;
 const BAR_PADDING: f64 = 8.0;
 const CONTROL_GAP: f64 = 4.0;
+const CONTROL_COUNT: usize = ToolbarAction::ALL.len();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolbarAction {
     Fullscreen,
+    Picture,
     ToggleInput,
     Stats,
     Disconnect,
 }
 
 impl ToolbarAction {
-    pub(crate) const ALL: [Self; 4] = [
+    // Const array lengths cannot read `Self::ALL`; runtime uses call ALL.len().
+    pub(crate) const ALL: [Self; 5] = [
         Self::Fullscreen,
+        Self::Picture,
         Self::ToggleInput,
         Self::Stats,
         Self::Disconnect,
     ];
 
-    fn label(self, fullscreen: bool, paused: bool, compact: bool) -> &'static str {
+    fn label(
+        self,
+        fullscreen: bool,
+        paused: bool,
+        compact: bool,
+        input_toggle_allowed: bool,
+    ) -> &'static str {
         match self {
             Self::Fullscreen if compact => "全屏",
             Self::Fullscreen if fullscreen => "窗口",
             Self::Fullscreen => "全屏",
+            Self::Picture if compact => "画质",
+            Self::Picture => "画质设置",
+            Self::ToggleInput if !input_toggle_allowed => "仅查看",
             Self::ToggleInput if compact => {
                 if paused {
                     "继续"
@@ -57,6 +70,19 @@ pub(crate) struct InputGate {
 }
 
 impl InputGate {
+    pub(crate) const fn with_paused(paused: bool) -> Self {
+        Self {
+            paused,
+            overlay: false,
+        }
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) -> bool {
+        let changed = self.paused != paused;
+        self.paused = paused;
+        changed
+    }
+
     pub(crate) fn allows_remote_input(&self) -> bool {
         !self.paused && !self.overlay
     }
@@ -67,6 +93,7 @@ impl InputGate {
         changed
     }
 
+    #[cfg(test)]
     pub(crate) fn toggle_paused(&mut self) -> bool {
         self.paused = !self.paused;
         self.paused
@@ -195,11 +222,13 @@ impl ToolbarState {
 pub(crate) struct ToolbarLayout {
     content: Option<Rect>,
     bar: Rect,
-    controls: [Option<Rect>; 4],
+    controls: [Option<Rect>; CONTROL_COUNT],
     status: Option<Rect>,
     summary: Option<Rect>,
     stats: Option<Rect>,
     paused_banner: Option<Rect>,
+    picture_dialog: Option<Rect>,
+    picture_close: Option<Rect>,
     font_scale: u32,
     stats_font_scale: u32,
     compact: bool,
@@ -227,13 +256,14 @@ impl ToolbarLayout {
         let content = content_rect(width, height);
 
         let desired = if compact {
-            [68.0, 68.0, 60.0, 60.0]
+            [56.0, 68.0, 60.0, 60.0, 56.0]
         } else {
-            [88.0, 104.0, 96.0, 96.0]
+            [72.0, 104.0, 96.0, 96.0, 88.0]
         };
         let available = (bar_w - 2.0 * BAR_PADDING).max(0.0);
         let desired_total: f64 = desired.iter().sum();
-        let gap = if desired_total + 3.0 * CONTROL_GAP <= available {
+        let gap_count = (ToolbarAction::ALL.len() - 1) as f64;
+        let gap = if desired_total + gap_count * CONTROL_GAP <= available {
             CONTROL_GAP
         } else {
             0.0
@@ -243,7 +273,7 @@ impl ToolbarLayout {
         } else {
             desired
         };
-        let mut controls = [None; 4];
+        let mut controls = [None; CONTROL_COUNT];
         let mut control_x = BAR_MARGIN + BAR_PADDING;
         let control_h = (bar_h - 2.0 * BAR_PADDING).max(0.0);
         for index in 0..controls.len() {
@@ -261,7 +291,11 @@ impl ToolbarLayout {
         }
 
         let controls_end = control_x - gap;
-        let status_width = text_width("正在控制", font_scale) + 2.0 * BAR_PADDING;
+        let status_text_width = ["仅查看", "控制已暂停", "正在控制"]
+            .into_iter()
+            .map(|label| text_width(label, font_scale))
+            .fold(0.0_f64, f64::max);
+        let status_width = status_text_width + 2.0 * BAR_PADDING;
         let status_x = controls_end + CONTROL_GAP;
         let mut summary_x = status_x;
         let status = if toolbar_visible && status_x + status_width <= BAR_MARGIN + bar_w {
@@ -327,6 +361,28 @@ impl ToolbarLayout {
             None
         };
 
+        let dialog_w = 560.0_f64.min((logical_w - 2.0 * BAR_MARGIN).max(0.0));
+        let dialog_h = 340.0_f64.min((logical_h - 2.0 * BAR_MARGIN).max(0.0));
+        let dialog_x = (logical_w - dialog_w) / 2.0;
+        let dialog_y = (logical_h - dialog_h) / 2.0;
+        let picture_dialog = nonzero_rect(physical_rect(
+            dialog_x, dialog_y, dialog_w, dialog_h, scale, width, height,
+        ));
+        // Keep the close control wholly in the last dialog row at every physical DPI.
+        let picture_close = picture_dialog.and_then(|rect| {
+            let row = rect.height / 10;
+            if row == 0 {
+                return None;
+            }
+            let close_width = scale_pixels(72.0, scale).min(rect.width);
+            nonzero_rect(Rect {
+                x: rect.x + (rect.width - close_width) / 2,
+                y: rect.y + 9 * row,
+                width: close_width,
+                height: row,
+            })
+        });
+
         Self {
             content,
             bar,
@@ -335,6 +391,8 @@ impl ToolbarLayout {
             summary,
             stats,
             paused_banner,
+            picture_dialog,
+            picture_close,
             font_scale: scale_pixels(f64::from(font_scale), scale).max(1),
             stats_font_scale: scale_pixels(12.0, scale).max(1),
             compact,
@@ -375,8 +433,9 @@ impl ToolbarLayout {
         action: ToolbarAction,
         fullscreen: bool,
         paused: bool,
+        input_toggle_allowed: bool,
     ) -> &'static str {
-        action.label(fullscreen, paused, self.compact)
+        action.label(fullscreen, paused, self.compact, input_toggle_allowed)
     }
 
     pub(crate) const fn content(&self) -> Option<Rect> {
@@ -401,6 +460,19 @@ impl ToolbarLayout {
 
     pub(crate) const fn paused_banner(&self) -> Option<Rect> {
         self.paused_banner
+    }
+
+    pub(crate) const fn picture_dialog(&self) -> Option<Rect> {
+        self.picture_dialog
+    }
+
+    pub(crate) const fn picture_close(&self) -> Option<Rect> {
+        self.picture_close
+    }
+
+    pub(crate) fn picture_close_at(&self, x: f64, y: f64) -> bool {
+        self.picture_close
+            .is_some_and(|rect| point_in_rect(x, y, rect))
     }
 
     pub(crate) const fn font_scale(&self) -> u32 {
@@ -546,6 +618,7 @@ mod tests {
             let width = (640.0 * scale).round() as u32;
             let height = (360.0 * scale).round() as u32;
             let layout = ToolbarLayout::new(width, height, scale, false, true, true);
+            assert_eq!(layout.controls.len(), ToolbarAction::ALL.len());
             assert_eq!(layout.bar().height, (32.0 * scale).round() as u32);
             assert!(layout.content().is_some());
             for action in ToolbarAction::ALL {
@@ -739,5 +812,67 @@ mod tests {
                 height: 1
             })
         );
+    }
+
+    #[test]
+    fn view_only_input_label_is_clear_and_fits_compact_and_wide_toolbars() {
+        for layout in [
+            ToolbarLayout::new(640, 360, 1.0, true, false, true),
+            ToolbarLayout::new(1440, 900, 1.0, true, false, true),
+        ] {
+            let rect = layout
+                .control(ToolbarAction::ToggleInput)
+                .expect("input control");
+            assert_eq!(
+                layout.label(ToolbarAction::ToggleInput, false, true, false),
+                "仅查看"
+            );
+            assert!(text_width("仅查看", layout.font_scale()) <= f64::from(rect.width));
+        }
+        let compact = ToolbarLayout::new(640, 360, 1.0, true, false, true);
+        let wide = ToolbarLayout::new(1440, 900, 1.0, true, false, true);
+        assert_eq!(
+            compact.label(ToolbarAction::ToggleInput, false, true, true),
+            "继续"
+        );
+        assert_eq!(
+            wide.label(ToolbarAction::ToggleInput, false, true, true),
+            "继续控制"
+        );
+    }
+
+    #[test]
+    fn picture_action_is_present_in_compact_and_wide_toolbars() {
+        let compact = ToolbarLayout::new(640, 360, 1.0, false, false, true);
+        let wide = ToolbarLayout::new(1440, 900, 1.0, false, false, true);
+
+        assert_eq!(compact.controls.len(), ToolbarAction::ALL.len());
+        assert_eq!(wide.controls.len(), ToolbarAction::ALL.len());
+        assert!(compact.control(ToolbarAction::Picture).is_some());
+        assert!(wide.control(ToolbarAction::Picture).is_some());
+        assert_eq!(
+            compact.label(ToolbarAction::Picture, false, false, true),
+            "画质"
+        );
+        assert_eq!(
+            wide.label(ToolbarAction::Picture, false, false, true),
+            "画质设置"
+        );
+
+        for layout in [
+            &compact,
+            &wide,
+            &ToolbarLayout::new(640, 360, 1.75, false, false, true),
+        ] {
+            let dialog = layout.picture_dialog().expect("dialog");
+            let close = layout.picture_close().expect("close");
+            assert!(close.y >= dialog.y + 8 * (dialog.height / 9));
+            assert!(close.y + close.height <= dialog.y + dialog.height);
+        }
+        let close = wide.picture_close().expect("picture close button");
+        let x = f64::from(close.x + close.width / 2);
+        let y = f64::from(close.y + close.height / 2);
+        assert!(wide.picture_close_at(x, y));
+        assert!(!wide.picture_close_at(x, f64::from(close.y + close.height)));
     }
 }

@@ -20,7 +20,9 @@ mod genkey;
 mod host_lifecycle;
 mod input_bridge;
 mod input_capture;
+mod manager_close;
 mod p2p_bridge;
+mod permissions;
 mod real;
 mod relay_bridge;
 mod relay_profiles_cmd;
@@ -101,8 +103,19 @@ enum VdisplayAction {
     },
 }
 
+#[derive(Debug, Clone, Subcommand)]
+enum McpAction {
+    /// Serve read-only diagnostics over this process's standard I/O.
+    Serve,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Start the opt-in local diagnostics MCP endpoint.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
     /// 生成 Ed25519 设备密钥，打印 device key id（BLAKE3 前 16 字节 base32）
     Genkey {
         /// 输出目录（默认 .tmp/devkeys）
@@ -138,6 +151,23 @@ enum Command {
     },
     /// 端到端自测：进程内 agent + client，跑 1 秒，断言握手与 ≥10 个视频 DATAGRAM
     Selftest,
+    /// 检查被控端系统权限（macOS：屏幕录制 / 辅助功能），可选触发授权提示
+    Permissions {
+        /// 输出 JSON（供管理器解析）
+        #[arg(long)]
+        json: bool,
+        /// 主动触发系统授权提示：录屏弹系统对话框，辅助功能打开系统设置面板
+        #[arg(long)]
+        request: bool,
+    },
+    /// 后台被控端：从已保存的 Host 配置直接启动 `dfy agent`（登录项使用）
+    HostOnly {
+        /// Host TOML 配置路径
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+    },
+    /// 打开「系统权限」面板（macOS 被控端）：屏幕录制 + 辅助功能
+    PermissionsUi,
     /// 发送标准 Wake-on-LAN 魔法包（仅适用于已授权局域网）
     Wol {
         /// 目标网卡 MAC 地址
@@ -287,6 +317,15 @@ enum Command {
         /// 观察时长（秒）
         #[arg(long, default_value_t = 10)]
         seconds: u64,
+        /// Keep a Manager-launched UI session open until its inherited close request.
+        #[arg(
+            long,
+            hide = true,
+            default_value_t = false,
+            conflicts_with = "seconds",
+            requires = "manager_close_channel"
+        )]
+        until_closed: bool,
         /// 把第一帧解码结果存成裸 BGRA 文件
         #[arg(long, value_name = "FILE")]
         save_first: Option<PathBuf>,
@@ -296,6 +335,9 @@ enum Command {
         /// 打开图形窗口显示远端画面（需要图形环境）
         #[arg(long, default_value_t = false)]
         ui: bool,
+        /// Private inherited close channel used only by Manager-launched Viewers.
+        #[arg(long, hide = true, default_value_t = false, requires_all = ["ui", "until_closed"])]
+        manager_close_channel: bool,
         /// UI 窗口启动即全屏（配合 --ui）
         #[arg(long, default_value_t = false)]
         fullscreen: bool,
@@ -386,8 +428,21 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    init_tracing();
     let cli = Cli::parse();
+    if let Command::Mcp {
+        action: McpAction::Serve,
+    } = &cli.command
+    {
+        return dfy_mcp::run_stdio().context("local MCP stdio server failed");
+    }
+    init_tracing();
+    let manager_close_signal = match &cli.command {
+        Command::View {
+            manager_close_channel: true,
+            ..
+        } => Some(manager_close::start_listener()?),
+        _ => None,
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -395,10 +450,11 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "macos")]
     if let Command::View { ui: true, .. } = &cli.command {
-        let opts = runtime.block_on(build_view_options(cli.command))?;
+        let opts = runtime.block_on(build_view_options(cli.command, manager_close_signal))?;
         let config = dfy_ui::ViewerConfig::new("大肥鱼远程")
             .with_stats(true)
-            .with_fullscreen(opts.fullscreen);
+            .with_fullscreen(opts.fullscreen)
+            .with_input_paused(true);
         return match dfy_ui::create_main_thread_viewer(config) {
             Ok((handle, main_viewer)) => {
                 let task = runtime.spawn(real::run_view_with_ui(opts, Some(handle)));
@@ -419,18 +475,23 @@ fn main() -> Result<()> {
         };
     }
 
-    runtime.block_on(run_command(cli.command))
+    runtime.block_on(run_command(cli.command, manager_close_signal))
 }
 
-async fn build_view_options(command: Command) -> Result<real::ViewOptions> {
+async fn build_view_options(
+    command: Command,
+    manager_close: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<real::ViewOptions> {
     let Command::View {
         addr,
         password,
         expect_fingerprint,
         seconds,
+        until_closed,
         save_first,
         control,
         ui,
+        manager_close_channel,
         fullscreen,
         clipboard,
         relay,
@@ -461,6 +522,10 @@ async fn build_view_options(command: Command) -> Result<real::ViewOptions> {
     else {
         anyhow::bail!("internal error: expected View command");
     };
+    anyhow::ensure!(
+        manager_close_channel == manager_close.is_some() && manager_close_channel == until_closed,
+        "internal Manager close channel or lifetime mismatch"
+    );
     let password = password.read()?;
     let relay_options = build_relay(
         relay,
@@ -489,9 +554,11 @@ async fn build_view_options(command: Command) -> Result<real::ViewOptions> {
         password,
         expect_fingerprint: expect,
         seconds,
+        until_closed,
         save_first_frame: save_first,
         control,
         ui,
+        manager_close,
         fullscreen,
         clipboard,
         audio_in,
@@ -519,7 +586,10 @@ async fn build_view_options(command: Command) -> Result<real::ViewOptions> {
     })
 }
 
-async fn run_command(command: Command) -> Result<()> {
+async fn run_command(
+    command: Command,
+    manager_close: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<()> {
     match command {
         Command::Genkey { out } => genkey::run(&out),
         Command::DemoAgent {
@@ -534,6 +604,12 @@ async fn run_command(command: Command) -> Result<()> {
             seconds,
         } => run_demo_client(&addr, password.read()?, expect_fingerprint, seconds).await,
         Command::Selftest => Box::pin(demo::selftest()).await,
+        Command::Permissions { json, request } => permissions::run(json, request),
+        Command::HostOnly { config } => host_lifecycle::host_only(&config),
+        Command::PermissionsUi => permissions::open_panel(),
+        Command::Mcp {
+            action: McpAction::Serve,
+        } => unreachable!("MCP stdio is dispatched before Tokio runtime creation"),
         Command::Wol {
             mac,
             broadcast,
@@ -693,7 +769,7 @@ async fn run_command(command: Command) -> Result<()> {
             .await
         }
         view @ Command::View { .. } => {
-            let opts = build_view_options(view).await?;
+            let opts = build_view_options(view, manager_close).await?;
             Box::pin(real::run_view(opts)).await.map(|_| ())
         }
     }
@@ -985,6 +1061,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mcp_serve_is_explicit_and_opt_in() {
+        let cli = Cli::try_parse_from(["dfy", "mcp", "serve"]).expect("parse MCP serve");
+        assert!(matches!(
+            cli.command,
+            Command::Mcp {
+                action: McpAction::Serve
+            }
+        ));
+        assert!(Cli::try_parse_from(["dfy", "mcp", "connect"]).is_err());
+    }
+
+    #[test]
     fn host_commands_parse_with_global_config_and_safe_defaults() {
         let cli = Cli::try_parse_from([
             "dfy",
@@ -1131,6 +1219,54 @@ mod tests {
         .expect("profile selected");
         assert_eq!(result.addr.to_string(), "127.0.0.1:21117");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn manager_close_channel_and_interactive_lifetime_are_paired_and_off_by_default() {
+        let ordinary = Cli::try_parse_from(["dfy", "view"]).expect("ordinary View parses");
+        let Command::View {
+            manager_close_channel,
+            until_closed,
+            seconds,
+            ..
+        } = ordinary.command
+        else {
+            panic!("expected View command");
+        };
+        assert!(!manager_close_channel);
+        assert!(!until_closed);
+        assert_eq!(seconds, 10);
+
+        assert!(Cli::try_parse_from(["dfy", "view", "--manager-close-channel"]).is_err());
+        assert!(Cli::try_parse_from(["dfy", "view", "--ui", "--until-closed"]).is_err());
+        assert!(Cli::try_parse_from([
+            "dfy",
+            "view",
+            "--ui",
+            "--manager-close-channel",
+            "--until-closed",
+            "--seconds",
+            "30"
+        ])
+        .is_err());
+        let manager = Cli::try_parse_from([
+            "dfy",
+            "view",
+            "--ui",
+            "--manager-close-channel",
+            "--until-closed",
+        ])
+        .expect("paired Manager-only UI flags parse");
+        let Command::View {
+            manager_close_channel,
+            until_closed,
+            ..
+        } = manager.command
+        else {
+            panic!("expected View command");
+        };
+        assert!(manager_close_channel);
+        assert!(until_closed);
     }
 
     #[test]

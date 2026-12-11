@@ -32,6 +32,7 @@
 pub mod event;
 pub mod keymap;
 pub mod macos_keymap;
+pub mod permissions;
 pub mod shortcut;
 pub mod testing;
 

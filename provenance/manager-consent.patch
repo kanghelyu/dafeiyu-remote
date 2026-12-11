@@ -1,0 +1,313 @@
+diff --git a/crates/dfy-manager/src/main.rs b/crates/dfy-manager/src/main.rs
+index 2f7c748..291f995 100644
+--- a/crates/dfy-manager/src/main.rs
++++ b/crates/dfy-manager/src/main.rs
+@@ -347,6 +347,7 @@ struct ViewerRequest {
+     relay_tag: String,
+     fingerprint: String,
+     clipboard: bool,
++    request_control: bool,
+     device_id: Option<String>,
+ }
+ 
+@@ -358,10 +359,17 @@ struct ConnectForm {
+     relay_tag: String,
+     fingerprint: String,
+     clipboard: bool,
++    request_control: bool,
+     show_password: bool,
+     remember_password: bool,
+ }
+ 
++impl ConnectForm {
++    fn take_control_request(&mut self) -> bool {
++        std::mem::take(&mut self.request_control)
++    }
++}
++
+ impl Default for ConnectForm {
+     fn default() -> Self {
+         Self {
+@@ -372,6 +380,7 @@ impl Default for ConnectForm {
+             relay_tag: String::new(),
+             fingerprint: String::new(),
+             clipboard: true,
++            request_control: false,
+             show_password: false,
+             remember_password: true,
+         }
+@@ -1262,6 +1271,8 @@ impl ManagerApp {
+     }
+ 
+     fn connect_form(&mut self) {
++        // A control request applies to this submission only, including validation or launch failure.
++        let request_control = self.connect.take_control_request();
+         let addr = match normalize_addr(&self.connect.addr) {
+             Ok(addr) => addr,
+             Err(err) => {
+@@ -1281,6 +1292,7 @@ impl ManagerApp {
+             relay_tag: self.connect.relay_tag.trim().to_string(),
+             fingerprint: self.connect.fingerprint.trim().to_string(),
+             clipboard: self.connect.clipboard,
++            request_control,
+             device_id: None,
+         };
+         match self.launch_viewer(request.clone(), &password) {
+@@ -1384,6 +1396,7 @@ impl ManagerApp {
+                 relay_tag: entry.relay_tag.clone(),
+                 fingerprint: entry.fingerprint.clone(),
+                 clipboard: self.connect.clipboard,
++                request_control: false,
+                 device_id: Some(entry.id.clone()),
+             },
+             password,
+@@ -1655,6 +1668,14 @@ struct AgentRequest {
+     virtual_spec: VirtualDisplaySpec,
+ }
+ 
++fn quick_connect_route_ready(use_relay: bool, has_selected_relay: bool) -> bool {
++    !use_relay || has_selected_relay
++}
++
++fn quick_connect_should_submit(route_ready: bool, clicked: bool, enter: bool) -> bool {
++    route_ready && (clicked || enter)
++}
++
+ fn view_command(
+     dfy: &Path,
+     request: &ViewerRequest,
+@@ -1672,7 +1693,10 @@ fn view_command(
+         }
+     }
+     let mut command = Command::new(dfy);
+-    command.args(["view", "--ui", "--control", "--password-stdin"]);
++    command.args(["view", "--ui", "--password-stdin"]);
++    if request.request_control {
++        command.arg("--control");
++    }
+     command.arg("--addr").arg(addr);
+     if request.clipboard {
+         command.arg("--clipboard");
+@@ -2567,6 +2591,39 @@ impl ManagerApp {
+                 });
+             });
+             ui.add_space(14.0);
++            ui.horizontal_wrapped(|ui| {
++                ui.label("连接方式");
++                ui.selectable_value(&mut self.connect.use_relay, false, "直接连接");
++                ui.selectable_value(&mut self.connect.use_relay, true, "中继备用");
++                if self.connect.use_relay {
++                    if let Some(name) = self.store.current_display() {
++                        ui.label(RichText::new(format!("· {name}")).small().color(COLOR_MUTED));
++                    }
++                }
++                ui.label("ⓘ")
++                    .on_hover_text("中继备用会先尝试直连，直连不可用时再使用所选中继。");
++            });
++            if self.connect.use_relay && self.store.selected().is_none() {
++                if ui.link("尚未配置中继，管理中继").clicked() {
++                    self.page = Page::Relays;
++                }
++            }
++            let route_ready = quick_connect_route_ready(
++                self.connect.use_relay,
++                self.store.selected().is_some(),
++            );
++            ui.add_enabled_ui(route_ready, |ui| {
++                ui.checkbox(
++                    &mut self.connect.request_control,
++                    "?????????",
++                )
++                .on_hover_text("??????????????????????");
++            });
++            ui.label(
++                RichText::new("??????????????????")
++                    .small()
++                    .color(COLOR_MUTED),
++            );
+             let mut submit_connect = false;
+             form_grid(ui, "quick-connect", |ui| {
+                 grid_label(ui, "主机地址", "connect-addr", |ui, width| {
+@@ -2614,6 +2671,15 @@ impl ManagerApp {
+                         }
+                     });
+                 });
++                if self.connect.use_relay {
++                    grid_label(ui, "中继码", "connect-tag", |ui, width| {
++                        ui.add_sized(
++                            [width, 0.0],
++                            egui::TextEdit::singleline(&mut self.connect.relay_tag)
++                                .hint_text("对方提供的 32 位会合码"),
++                        );
++                    });
++                }
+             });
+             ui.add_space(16.0);
+             ui.add_space(10.0);
+@@ -2630,11 +2696,13 @@ impl ManagerApp {
+                 .color(COLOR_MUTED),
+             );
+             ui.horizontal_wrapped(|ui| {
+-                if ui
+-                    .add_sized([128.0, 38.0], primary_button("连接"))
+-                    .clicked()
+-                    || submit_connect
+-                {
++                let connect_clicked = ui
++                    .add_enabled_ui(route_ready, |ui| {
++                        ui.add_sized([128.0, 38.0], primary_button("连接"))
++                    })
++                    .inner
++                    .clicked();
++                if quick_connect_should_submit(route_ready, connect_clicked, submit_connect) {
+                     self.connect_form();
+                 }
+                 if ui.button("保存为新设备").clicked() {
+@@ -2666,17 +2734,7 @@ impl ManagerApp {
+                                 egui::TextEdit::singleline(&mut self.connect.name),
+                             );
+                         });
+-                        grid_label(ui, "中继会合 tag", "connect-tag", |ui, width| {
+-                            ui.add_enabled(
+-                                self.connect.use_relay,
+-                                egui::TextEdit::singleline(&mut self.connect.relay_tag)
+-                                    .desired_width(width)
+-                                    .hint_text("使用中继时填写 32 位 hex"),
+-                            );
+-                        });
+-                        ui.label("使用当前中继");
+-                        ui.checkbox(&mut self.connect.use_relay, "");
+-                        ui.end_row();
++
+                         grid_label(
+                             ui,
+                             "证书指纹（可选）",
+@@ -4905,6 +4963,7 @@ mod tests {
+             relay_tag: String::new(),
+             fingerprint: String::new(),
+             clipboard: true,
++            request_control: false,
+             device_id: None,
+         };
+         let command =
+@@ -4915,6 +4974,7 @@ mod tests {
+             .collect();
+         assert!(args.iter().any(|arg| arg == "--password-stdin"));
+         assert!(args.iter().any(|arg| arg == "--clipboard"));
++        assert!(!args.iter().any(|arg| arg == "--control"));
+         assert!(!args.iter().any(|arg| arg == "--password"));
+     }
+ 
+@@ -4927,6 +4987,7 @@ mod tests {
+             relay_tag: "ab".repeat(16),
+             fingerprint: String::new(),
+             clipboard: false,
++            request_control: false,
+             device_id: None,
+         };
+         let command = view_command(
+@@ -4944,9 +5005,104 @@ mod tests {
+             .windows(2)
+             .any(|pair| pair == ["--relay-profile", "office"]));
+         assert!(args.iter().any(|arg| arg == "--auto-path"));
++        assert!(!args.iter().any(|arg| arg == "--control"));
+         assert!(!args.iter().any(|arg| arg == "--relay-key"));
+     }
+ 
++    #[test]
++    fn explicit_control_is_forwarded_for_direct_and_relay_only() {
++        for use_relay in [false, true] {
++            let request = ViewerRequest {
++                label: "test".into(),
++                addr: "127.0.0.1:21116".into(),
++                use_relay,
++                relay_tag: "ab".repeat(16),
++                fingerprint: String::new(),
++                clipboard: false,
++                request_control: true,
++                device_id: None,
++            };
++            let relay_id = use_relay.then_some("office");
++            let args: Vec<String> = view_command(
++                Path::new("dfy"),
++                &request,
++                Path::new("relay.toml"),
++                relay_id,
++            )
++            .unwrap()
++            .get_args()
++            .map(|arg| arg.to_string_lossy().into_owned())
++            .collect();
++            assert!(args.iter().any(|arg| arg == "--control"));
++            assert_eq!(args.iter().filter(|arg| *arg == "--clipboard").count(), 0);
++            assert_eq!(args.iter().any(|arg| arg == "--auto-path"), use_relay);
++        }
++    }
++
++    #[test]
++    fn control_opt_in_does_not_request_clipboard() {
++        let request = ViewerRequest {
++            label: "test".into(),
++            addr: "127.0.0.1:21116".into(),
++            use_relay: false,
++            relay_tag: String::new(),
++            fingerprint: String::new(),
++            clipboard: false,
++            request_control: true,
++            device_id: None,
++        };
++        let args: Vec<String> = view_command(
++            Path::new("dfy"),
++            &request,
++            Path::new("relay.toml"),
++            None,
++        )
++        .unwrap()
++        .get_args()
++        .map(|arg| arg.to_string_lossy().into_owned())
++        .collect();
++        assert!(args.iter().any(|arg| arg == "--control"));
++        assert!(!args.iter().any(|arg| arg == "--clipboard"));
++    }
++
++    #[test]
++    fn failed_submission_consumes_control_request_before_validation() {
++        let mut form = ConnectForm::default();
++        form.request_control = true;
++        let request_control = form.take_control_request();
++        assert!(request_control);
++        assert!(normalize_addr("").is_err());
++        assert!(!form.request_control);
++        assert!(!form.take_control_request());
++    }
++
++    #[test]
++    fn missing_relay_disables_choice_and_both_submit_routes() {
++        assert!(quick_connect_route_ready(false, false));
++        assert!(quick_connect_route_ready(false, true));
++        assert!(!quick_connect_route_ready(true, false));
++        assert!(quick_connect_route_ready(true, true));
++        assert!(!quick_connect_should_submit(false, true, false));
++        assert!(!quick_connect_should_submit(false, false, true));
++        assert!(quick_connect_should_submit(true, true, false));
++        assert!(quick_connect_should_submit(true, false, true));
++    }
++
++    #[test]
++    fn control_request_is_transient_and_consumed_once() {
++        let mut form = ConnectForm::default();
++        assert!(!form.request_control);
++        assert!(!form.take_control_request());
++        form.request_control = true;
++        assert!(form.take_control_request());
++        assert!(!form.take_control_request());
++        assert!(!form.request_control);
++
++        let entry = DeviceEntry::new("test".into(), "127.0.0.1:21116".into());
++        let persisted = toml::to_string(&entry).unwrap();
++        assert!(!persisted.contains("request_control"));
++    }
++
+     #[test]
+     fn relay_tag_and_fingerprint_are_validated() {
+         assert!(validate_relay_tag(&"ab".repeat(16)).is_ok());

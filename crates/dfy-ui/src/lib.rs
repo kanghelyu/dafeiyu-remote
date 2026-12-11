@@ -77,7 +77,11 @@
 
 mod frame;
 mod keymap;
+#[cfg(feature = "window")]
+mod picture_editor;
 mod scroll;
+#[cfg(feature = "window")]
+mod session_picture_controls;
 mod source;
 mod stats;
 mod toolbar;
@@ -140,6 +144,11 @@ pub struct ViewerConfig {
     pub initial_size: (u32, u32),
     /// 窗口启动即无边框全屏（`Fullscreen::Borderless`）；`F11` 或工具栏随时切换。
     pub fullscreen: bool,
+    /// 本地输入是否在首帧暂停；CLI 会在握手后按用户请求与 Host 授权设置。
+    pub input_paused_on_start: bool,
+    /// Whether this session may toggle local keyboard and mouse forwarding.
+    /// Enable only after local consent and host authorization.
+    pub input_toggle_allowed: bool,
     /// 是否在窗口标题里显示「画面尺寸 · FPS · 单帧渲染耗时」。
     ///
     /// 关闭（默认）时标题保持 [`ViewerConfig::title`] 不变；开启时每 500ms 最多刷新一次。
@@ -180,6 +189,20 @@ impl ViewerConfig {
     #[must_use]
     pub fn with_fullscreen(mut self, fullscreen: bool) -> Self {
         self.fullscreen = fullscreen;
+        self
+    }
+
+    /// 设置窗口启动时本地键鼠输入是否暂停。
+    #[must_use]
+    pub fn with_input_paused(mut self, paused: bool) -> Self {
+        self.input_paused_on_start = paused;
+        self
+    }
+
+    /// Allow local input toggling after session consent and host authorization.
+    #[must_use]
+    pub fn with_input_toggle_allowed(mut self, allowed: bool) -> Self {
+        self.input_toggle_allowed = allowed;
         self
     }
 
@@ -229,9 +252,108 @@ impl Default for ViewerConfig {
             title: "大肥鱼远程 · 主控端".to_string(),
             initial_size: Self::DEFAULT_INITIAL_SIZE,
             fullscreen: false,
+            input_paused_on_start: false,
+            input_toggle_allowed: false,
             show_stats: false,
             scale: None,
         }
+    }
+}
+
+/// Host-applied VideoConfig snapshot used only as configured state.
+///
+/// This may come from ordinary adaptation. It is not a request acknowledgement
+/// and must not overwrite the UI's local requested-max draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VideoConfigSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+impl VideoConfigSnapshot {
+    #[must_use]
+    pub const fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Self {
+        Self {
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+        }
+    }
+}
+
+/// Verified viewer-side quality UI status.
+///
+/// `can_request` must be set by the session owner from authenticated permission
+/// plus the current session capability. Server lease/clamp remains authoritative;
+/// this type intentionally has no lease/ack fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QualityControlStatus {
+    /// Last observed host VideoConfig; `None` means unknown.
+    pub configured: Option<VideoConfigSnapshot>,
+    /// Authenticated permission + active-session capability; not a lease grant.
+    pub can_request: bool,
+}
+
+impl QualityControlStatus {
+    #[must_use]
+    pub const fn eligible(can_request: bool) -> Self {
+        Self {
+            configured: None,
+            can_request,
+        }
+    }
+}
+
+/// Full-set local quality Apply draft.
+///
+/// All four fields are positive. Reset is represented by
+/// [`ViewerEvent::QualityControlReset`] (all-zero wire request), so mixed zeros
+/// cannot be constructed through this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityControlRequest {
+    fps: u32,
+    bitrate_kbps: u32,
+    width: u32,
+    height: u32,
+}
+
+impl QualityControlRequest {
+    #[must_use]
+    pub fn apply(fps: u32, bitrate_kbps: u32, width: u32, height: u32) -> Option<Self> {
+        (fps != 0 && bitrate_kbps != 0 && width != 0 && height != 0).then_some(Self {
+            fps,
+            bitrate_kbps,
+            width,
+            height,
+        })
+    }
+
+    #[must_use]
+    pub const fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    #[must_use]
+    pub const fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
+    }
+
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub const fn is_reset(&self) -> bool {
+        self.fps == 0 && self.bitrate_kbps == 0 && self.width == 0 && self.height == 0
     }
 }
 
@@ -278,6 +400,10 @@ pub enum ViewerEvent {
         /// 垂直增量。
         dy: i16,
     },
+    /// Local quality Apply: full four-field positive draft only; never remote input.
+    QualityControlApply(QualityControlRequest),
+    /// Local quality Reset: all-zero wire request; never remote input.
+    QualityControlReset,
     /// 窗口已关闭（用户点 X、`Esc`、帧来源结束、或调用方关闭）；这是**终态**事件。
     Closed,
     /// `Ctrl+Alt+Shift+Q` 或工具栏：调用方应切换「是否允许远控输入」（只发事件，不实现业务）。
@@ -346,6 +472,47 @@ impl PresenterHandle {
             tracing::debug!("viewer 事件循环已退出，忽略统计更新");
         }
     }
+
+    /// Publish verified quality-control eligibility and last configured VideoConfig.
+    ///
+    /// Latest snapshot wins; proxy failure is ignored. A VideoConfig update can be
+    /// ordinary adaptation and never acknowledges a sent request.
+    pub fn quality_send_failed(&self) {
+        let _ = self.proxy.send_event(UiCommand::QualitySendFailed);
+    }
+
+    pub fn quality_sent_unconfirmed(&self) {
+        let _ = self.proxy.send_event(UiCommand::QualitySentUnconfirmed);
+    }
+
+    pub fn update_quality(&self, status: QualityControlStatus) {
+        self.mailbox.store_quality(status);
+        if self.proxy.send_event(UiCommand::QualityUpdated).is_err() {
+            tracing::debug!("viewer 事件循环已退出，忽略画质配置更新");
+        }
+    }
+
+    /// Synchronize whether this authenticated session may expose the local input toggle.
+    pub fn set_input_toggle_allowed(&self, allowed: bool) {
+        if self
+            .proxy
+            .send_event(UiCommand::SetInputToggleAllowed(allowed))
+            .is_err()
+        {
+            tracing::debug!("viewer 事件循环已退出，忽略输入权限更新");
+        }
+    }
+
+    /// Synchronize the local input toggle with authenticated session consent.
+    pub fn set_input_paused(&self, paused: bool) {
+        if self
+            .proxy
+            .send_event(UiCommand::SetInputPaused(paused))
+            .is_err()
+        {
+            tracing::debug!("viewer 事件循环已退出，忽略输入权限状态更新");
+        }
+    }
 }
 
 /// 上屏窗口句柄：收窗口事件 + 推帧。
@@ -395,6 +562,8 @@ mod tests {
     fn viewer_config_default_and_new() {
         let default = ViewerConfig::default();
         assert!(!default.fullscreen);
+        assert!(!default.input_paused_on_start);
+        assert!(!default.input_toggle_allowed);
         assert!(!default.show_stats);
         assert_eq!(default.scale, None);
         assert_eq!(default.initial_size, (1280, 720));
@@ -416,11 +585,15 @@ mod tests {
         let config = ViewerConfig::new("测试")
             .with_initial_size(1920, 1080)
             .with_fullscreen(true)
+            .with_input_paused(true)
+            .with_input_toggle_allowed(true)
             .with_stats(true)
             .with_scale(Some(2.0));
         assert_eq!(config.title, "测试");
         assert_eq!(config.initial_size, (1920, 1080));
         assert!(config.fullscreen);
+        assert!(config.input_paused_on_start);
+        assert!(config.input_toggle_allowed);
         assert!(config.show_stats);
         assert_eq!(config.scale, Some(2.0));
     }
@@ -518,6 +691,35 @@ mod tests {
                 button: Some(1),
                 down: true
             }
+        );
+    }
+
+    #[test]
+    fn quality_control_request_is_full_set_only() {
+        assert!(QualityControlRequest::apply(0, 8000, 1920, 1080).is_none());
+        assert!(QualityControlRequest::apply(60, 0, 1920, 1080).is_none());
+        assert!(QualityControlRequest::apply(60, 8000, 0, 1080).is_none());
+        assert!(QualityControlRequest::apply(60, 8000, 1920, 0).is_none());
+
+        let request =
+            QualityControlRequest::apply(120, 100_000, 3840, 2160).expect("full set is valid");
+        assert!(!request.is_reset());
+        assert_eq!(request.fps(), 120);
+        assert_eq!(request.bitrate_kbps(), 100_000);
+        assert_eq!(request.width(), 3840);
+        assert_eq!(request.height(), 2160);
+    }
+
+    #[test]
+    fn viewer_event_quality_variants_are_comparable() {
+        let request = QualityControlRequest::apply(30, 15_000, 1920, 1080).expect("valid apply");
+        assert_eq!(
+            ViewerEvent::QualityControlApply(request),
+            ViewerEvent::QualityControlApply(request)
+        );
+        assert_ne!(
+            ViewerEvent::QualityControlApply(request),
+            ViewerEvent::QualityControlReset
         );
     }
 }

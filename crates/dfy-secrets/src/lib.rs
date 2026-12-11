@@ -217,11 +217,13 @@ mod macos {
     #[link(name = "Security", kind = "framework")]
     extern "C" {
         static kSecClass: CFTypeRef;
+        static kSecClassGenericPassword: CFTypeRef;
         static kSecAttrService: CFTypeRef;
         static kSecAttrAccount: CFTypeRef;
         static kSecValueData: CFTypeRef;
         static kSecReturnData: CFTypeRef;
         static kSecMatchLimit: CFTypeRef;
+        static kSecMatchLimitOne: CFTypeRef;
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
         fn SecItemUpdate(query: CFDictionaryRef, changes: CFDictionaryRef) -> i32;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
@@ -230,6 +232,7 @@ mod macos {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
         fn CFStringCreateWithBytes(
             allocator: CFTypeRef,
             bytes: *const u8,
@@ -292,21 +295,35 @@ mod macos {
         })
     }
 
+    /// kSecClassGenericPassword 的属性字典。
+    ///
+    /// 键必须用 CoreFoundation 自带的常量：手写的 "genp" 字符串不是
+    /// kSecClassGenericPassword（后者是 FourCC 数字对象），Security 框架会把它
+    /// 当成非法属性直接 abort（进程收到 SIGTRAP，不是可捕获的错误）。
     fn query(service: &str, account: &str) -> Owned {
         let service = string(service);
         let account = string(account);
-        let class = string("genp");
-        let keys = [unsafe { kSecClass }, unsafe { kSecAttrService }, unsafe {
-            kSecAttrAccount
-        }];
         dictionary(&[
-            (keys[0], class.0),
-            (keys[1], service.0),
-            (keys[2], account.0),
+            (unsafe { kSecClass }, unsafe { kSecClassGenericPassword }),
+            (unsafe { kSecAttrService }, service.0),
+            (unsafe { kSecAttrAccount }, account.0),
         ])
     }
 
+    fn boolean(value: bool) -> Owned {
+        Owned(unsafe { kCFBooleanTrue })
+    }
+
     fn status_error(operation: &str, status: i32) -> anyhow::Error {
+        // errSecInteractionNotAllowed：钥匙串已锁或进程不在用户登录会话里（例如 SSH、
+        // 后台 launchd 任务）。影响被控端「保存并后台启动」这一主要路径，所以给出可执行的提示。
+        if status == -25308 {
+            return anyhow::anyhow!(
+                "Keychain {operation}失败（OSStatus {status}：需要用户交互）：当前会话没有解锁钥匙串。\
+                 请在大肥鱼远程的图形界面里操作（被控端 → 保存并后台启动），\
+                 或在「钥匙串访问」里确认 login 钥匙串已解锁后再试"
+            );
+        }
         anyhow::anyhow!("Keychain {operation}失败（OSStatus {status}）；请确认当前用户钥匙串已解锁")
     }
 
@@ -314,7 +331,16 @@ mod macos {
         let query = query(service, account);
         let secret = data(plaintext);
         let mut result = ptr::null();
-        let status = unsafe { SecItemAdd(query.0, &mut result) };
+        // SecItemAdd 需要 class + 账号 + 数据；现有的 query 只带定位属性。
+        let service_key = string(service);
+        let account_key = string(account);
+        let add = dictionary(&[
+            (unsafe { kSecClass }, unsafe { kSecClassGenericPassword }),
+            (unsafe { kSecAttrService }, service_key.0),
+            (unsafe { kSecAttrAccount }, account_key.0),
+            (unsafe { kSecValueData }, secret.0),
+        ]);
+        let status = unsafe { SecItemAdd(add.0, &mut result) };
         if !result.is_null() {
             unsafe { CFRelease(result) };
         }
@@ -346,20 +372,15 @@ mod macos {
             handle == keychain_handle(service, account),
             "Keychain 凭据句柄与账户不匹配"
         );
-        let return_data = 1u8;
-        let limit = string("m_LimitOne");
-        let class = string("genp");
+        let return_data = boolean(true);
         let service = string(service);
         let account = string(account);
         let entries = [
-            (unsafe { kSecClass }, class.0),
+            (unsafe { kSecClass }, unsafe { kSecClassGenericPassword }),
             (unsafe { kSecAttrService }, service.0),
             (unsafe { kSecAttrAccount }, account.0),
-            (
-                unsafe { kSecReturnData },
-                &return_data as *const u8 as CFTypeRef,
-            ),
-            (unsafe { kSecMatchLimit }, limit.0),
+            (unsafe { kSecReturnData }, return_data.0),
+            (unsafe { kSecMatchLimit }, unsafe { kSecMatchLimitOne }),
         ];
         let query = dictionary(&entries);
         let mut result = ptr::null();

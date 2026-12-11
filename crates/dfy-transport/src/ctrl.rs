@@ -60,6 +60,18 @@ impl CtrlSender {
         self.send.finish().context("关闭 control 发送方向失败")
     }
 
+    /// 等待对端确认已收到 `finish()` 之前的全部 control 流数据。
+    ///
+    /// 主动关闭连接前必须等这一步：`Connection::close` 会立即发送
+    /// CONNECTION_CLOSE，丢弃尚未被确认的流数据，对端就只能看到传输层断开，
+    /// 读不到已经排队的最后一帧（例如 `Bye`）。
+    pub async fn finished_by_peer(&self) -> Result<()> {
+        match self.send.stopped().await {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err).context("等待 control 流对端确认失败"),
+        }
+    }
+
     /// 对端连接句柄（用于主动关闭连接）。
     pub fn connection(&self) -> &Connection {
         &self.peer

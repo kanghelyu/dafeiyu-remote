@@ -1,0 +1,1128 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1445,6 +1445,7 @@
+  "toml",
+  "tracing",
+  "tracing-subscriber",
++ "windows 0.62.2",
+  "zeroize",
+ ]
+ 
+--- a/crates/dfy-manager/Cargo.toml
++++ b/crates/dfy-manager/Cargo.toml
+@@ -32,3 +32,10 @@
+ tracing.workspace = true
+ tracing-subscriber.workspace = true
+ zeroize = { version = "1", features = ["alloc"] }
++
++[target.'cfg(windows)'.dependencies]
++windows = { version = "0.62", features = [
++    "Win32_Foundation",
++    "Win32_Security",
++    "Win32_System_Pipes",
++] }
+--- a/crates/dfy-manager/src/main.rs
++++ b/crates/dfy-manager/src/main.rs
+@@ -3,7 +3,7 @@
+ #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+ 
+ use std::fs;
+-use std::io::{self, BufRead, Write};
++use std::io::{self, BufRead, Read, Write};
+ use std::net::SocketAddr;
+ use std::path::{Path, PathBuf};
+ use std::process::{Child, Command, Stdio};
+@@ -638,12 +638,63 @@
+     Agent,
+ }
+ 
++const VIEWER_CLOSE_GRACE: Duration = Duration::from_secs(3);
++const VIEWER_CLOSE_FRAME: u8 = 0x01;
++
++fn add_manager_viewer_lifetime_args(command: &mut Command) {
++    command.args(["--manager-close-channel", "--until-closed"]);
++}
++
++#[derive(Debug, Default, Clone, Copy)]
++struct ChildStopLifecycle {
++    requested_at: Option<Instant>,
++    force_sent: bool,
++    exited: bool,
++}
++
++impl ChildStopLifecycle {
++    fn request(&mut self, now: Instant) -> bool {
++        if self.requested_at.is_some() || self.exited {
++            return false;
++        }
++        self.requested_at = Some(now);
++        true
++    }
++
++    fn is_closing(self) -> bool {
++        self.requested_at.is_some() && !self.exited
++    }
++
++    fn force_due(self, now: Instant) -> bool {
++        !self.exited
++            && !self.force_sent
++            && self
++                .requested_at
++                .is_some_and(|started| now.saturating_duration_since(started) >= VIEWER_CLOSE_GRACE)
++    }
++
++    fn mark_force_sent(&mut self) {
++        self.force_sent = true;
++    }
++
++    fn mark_exited(&mut self) {
++        self.exited = true;
++    }
++}
++
++fn write_viewer_close_request(writer: &mut impl Write) -> io::Result<()> {
++    writer.write_all(&[VIEWER_CLOSE_FRAME])?;
++    writer.flush()
++}
++
+ struct ManagedChild {
+     id: u64,
+     child: Child,
+     kind: ChildKind,
+     label: String,
+     last_output: String,
++    close_request: Option<fs::File>,
++    stop: ChildStopLifecycle,
+ }
+ 
+ #[derive(Clone)]
+@@ -936,20 +987,36 @@
+ 
+     fn poll_children(&mut self) {
+         let mut exited = Vec::new();
++        let now = Instant::now();
+         for child in &mut self.children {
+-            if let Ok(Some(status)) = child.child.try_wait() {
+-                exited.push((
+-                    child.id,
+-                    child.kind.clone(),
+-                    child.label.clone(),
+-                    child.last_output.clone(),
+-                    status.code(),
+-                ));
++            match child.child.try_wait() {
++                Ok(Some(status)) => {
++                    child.stop.mark_exited();
++                    exited.push((
++                        child.id,
++                        child.kind.clone(),
++                        child.label.clone(),
++                        child.last_output.clone(),
++                        status.code(),
++                        child.stop.force_sent,
++                    ));
++                }
++                Ok(None) if child.stop.force_due(now) => {
++                    if child.child.kill().is_ok() {
++                        child.stop.mark_force_sent();
++                    }
++                }
++                Err(_) if child.stop.force_due(now) => {
++                    if child.child.kill().is_ok() {
++                        child.stop.mark_force_sent();
++                    }
++                }
++                Ok(None) | Err(_) => {}
+             }
+         }
+         self.children
+             .retain(|child| !exited.iter().any(|(id, ..)| *id == child.id));
+-        for (_, kind, label, output, code) in exited {
++        for (_, kind, label, output, code, forced) in exited {
+             if let ChildKind::Viewer {
+                 device_id: Some(id),
+             } = &kind
+@@ -958,13 +1025,18 @@
+                     self.set_status(format!("更新最近使用时间失败：{err}"), true);
+                 }
+             }
+-            let exit = code.map_or_else(|| "信号终止".to_string(), |code| format!("退出码 {code}"));
+-            let detail = if output.is_empty() {
+-                format!("{label} 已{exit}")
++            let detail = if forced {
++                format!("{label} 未在限定时间内关闭，已强制停止")
+             } else {
+-                format!("{label} 已{exit}：{output}")
++                let exit =
++                    code.map_or_else(|| "信号终止".to_string(), |code| format!("退出码 {code}"));
++                if output.is_empty() {
++                    format!("{label} 已{exit}")
++                } else {
++                    format!("{label} 已{exit}：{output}")
++                }
+             };
+-            self.set_status(detail, code != Some(0));
++            self.set_status(detail, forced || code != Some(0));
+         }
+     }
+ 
+@@ -1561,9 +1633,19 @@
+     ) -> Result<()> {
+         validate_password(password)?;
+         configure_command(&mut command);
++        #[cfg(windows)]
++        let (close_reader, close_request) = if matches!(&kind, ChildKind::Viewer { .. }) {
++            let (reader, writer) = create_viewer_close_pipe()?;
++            add_manager_viewer_lifetime_args(&mut command);
++            (Some(reader), Some(writer))
++        } else {
++            (None, None)
++        };
++        #[cfg(not(windows))]
++        let (close_reader, close_request): (Option<fs::File>, Option<fs::File>) = (None, None);
+         command
+             .stdin(Stdio::piped())
+-            .stdout(Stdio::null())
++            .stdout(close_reader.map_or_else(Stdio::null, Stdio::from))
+             .stderr(Stdio::piped());
+         let mut child = command
+             .spawn()
+@@ -1598,6 +1680,8 @@
+             kind,
+             label: label.to_string(),
+             last_output: String::new(),
++            close_request,
++            stop: ChildStopLifecycle::default(),
+         });
+         Ok(())
+     }
+@@ -1616,6 +1700,42 @@
+     }
+ 
+     fn stop_child(&mut self, id: u64) {
++        let mut force_immediately = false;
++        let mut closing_label = None;
++        if let Some(child) = self.children.iter_mut().find(|child| child.id == id) {
++            if matches!(&child.kind, ChildKind::Viewer { .. }) {
++                if child.stop.requested_at.is_some() || child.stop.exited {
++                    return;
++                }
++                if matches!(child.child.try_wait(), Ok(Some(_))) {
++                    child.stop.mark_exited();
++                    return;
++                }
++                if child.close_request.is_some() {
++                    if !child.stop.request(Instant::now()) {
++                        return;
++                    }
++                    if let Some(mut request) = child.close_request.take() {
++                        let _ = write_viewer_close_request(&mut request);
++                    }
++                    closing_label = Some(child.label.clone());
++                } else {
++                    // Non-Windows Manager builds do not have the inherited close pipe;
++                    // preserve their previous immediate-stop behavior.
++                    force_immediately = true;
++                }
++            } else {
++                force_immediately = true;
++            }
++        }
++        if force_immediately {
++            self.force_stop_child(id);
++        } else if let Some(label) = closing_label {
++            self.set_status(format!("{label} 正在关闭…"), false);
++        }
++    }
++
++    fn force_stop_child(&mut self, id: u64) {
+         if let Some(index) = self.children.iter().position(|child| child.id == id) {
+             let mut child = self.children.remove(index);
+             let label = child.label.clone();
+@@ -1641,6 +1761,31 @@
+         for id in ids {
+             self.stop_child(id);
+         }
++        let deadline = Instant::now() + VIEWER_CLOSE_GRACE;
++        loop {
++            let mut all_exited = true;
++            for child in &mut self.children {
++                if matches!(child.child.try_wait(), Ok(None) | Err(_)) {
++                    all_exited = false;
++                    if Instant::now() >= deadline {
++                        if child.child.kill().is_ok() {
++                            child.stop.mark_force_sent();
++                        }
++                    }
++                }
++            }
++            if all_exited || Instant::now() >= deadline {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(20));
++        }
++        for child in &mut self.children {
++            if matches!(child.child.try_wait(), Ok(None) | Err(_)) {
++                let _ = child.child.kill();
++            }
++            let _ = child.child.wait();
++        }
++        self.children.clear();
+         self.agent.password.clear();
+         self.connect.password.clear();
+     }
+@@ -1980,6 +2125,39 @@
+             Ok((host_status(dfy, config)?, None))
+         }
+     }
++}
++
++#[cfg(windows)]
++fn create_viewer_close_pipe() -> Result<(fs::File, fs::File)> {
++    use std::os::windows::io::FromRawHandle;
++    use windows::Win32::Foundation::{
++        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
++    };
++    use windows::Win32::Security::SECURITY_ATTRIBUTES;
++    use windows::Win32::System::Pipes::CreatePipe;
++
++    let mut read_handle = HANDLE::default();
++    let mut write_handle = HANDLE::default();
++    let attributes = SECURITY_ATTRIBUTES {
++        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
++        lpSecurityDescriptor: std::ptr::null_mut(),
++        bInheritHandle: true.into(),
++    };
++    unsafe {
++        CreatePipe(&mut read_handle, &mut write_handle, Some(&attributes), 0)?;
++    }
++    if let Err(error) =
++        unsafe { SetHandleInformation(write_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
++    {
++        unsafe {
++            let _ = CloseHandle(read_handle);
++            let _ = CloseHandle(write_handle);
++        }
++        return Err(error.into());
++    }
++    let reader = unsafe { fs::File::from_raw_handle(read_handle.0) };
++    let writer = unsafe { fs::File::from_raw_handle(write_handle.0) };
++    Ok((reader, writer))
+ }
+ 
+ fn configure_command(command: &mut Command) {
+@@ -3914,7 +4092,7 @@
+                 "启动远控窗口或被控端后，可在这里查看输出并停止进程。",
+             );
+         }
+-        let children: Vec<(u64, String, String)> = self
++        let children: Vec<(u64, String, String, bool)> = self
+             .children
+             .iter()
+             .map(|child| {
+@@ -3926,14 +4104,23 @@
+                     } else {
+                         child.last_output.clone()
+                     },
++                    child.stop.is_closing(),
+                 )
+             })
+             .collect();
+-        for (id, label, detail) in children {
++        for (id, label, detail, closing) in children {
+             card(ui, |ui| {
+                 let compact = ui.available_width() < 600.0;
+                 ui.horizontal_top(|ui| {
+-                    status_pill(ui, "运行中", StatusPill::Success);
++                    status_pill(
++                        ui,
++                        if closing { "关闭中" } else { "运行中" },
++                        if closing {
++                            StatusPill::Warning
++                        } else {
++                            StatusPill::Success
++                        },
++                    );
+                     ui.add_space(10.0);
+                     ui.vertical(|ui| {
+                         ui.label(RichText::new(label).strong());
+@@ -3943,7 +4130,17 @@
+                     });
+                     if !compact {
+                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-                            if ui.button("停止").clicked() {
++                            if ui
++                                .add_enabled(
++                                    !closing,
++                                    egui::Button::new(if closing {
++                                        "正在关闭…"
++                                    } else {
++                                        "停止"
++                                    }),
++                                )
++                                .clicked()
++                            {
+                                 self.stop_child(id);
+                             }
+                         });
+@@ -3951,7 +4148,13 @@
+                 });
+                 if compact {
+                     ui.add_space(10.0);
+-                    if ui.button("停止").clicked() {
++                    if ui
++                        .add_enabled(
++                            !closing,
++                            egui::Button::new(if closing { "正在关闭…" } else { "停止" }),
++                        )
++                        .clicked()
++                    {
+                         self.stop_child(id);
+                     }
+                 }
+@@ -4808,6 +5011,57 @@
+     }
+ 
+     #[test]
++    fn viewer_stop_sends_one_request_and_real_exit_avoids_fallback() {
++        let start = Instant::now();
++        let mut state = ChildStopLifecycle::default();
++        assert!(state.request(start));
++        assert!(!state.request(start + Duration::from_millis(1)));
++        assert!(!state.force_due(start + VIEWER_CLOSE_GRACE - Duration::from_millis(1)));
++        state.mark_exited();
++        assert!(!state.force_due(start + VIEWER_CLOSE_GRACE));
++    }
++
++    #[test]
++    fn unresponsive_viewer_reaches_one_bounded_force_stop() {
++        let start = Instant::now();
++        let mut state = ChildStopLifecycle::default();
++        assert!(state.request(start));
++        assert!(!state.force_due(start + VIEWER_CLOSE_GRACE - Duration::from_millis(1)));
++        assert!(state.force_due(start + VIEWER_CLOSE_GRACE));
++        state.mark_force_sent();
++        assert!(!state.force_due(start + VIEWER_CLOSE_GRACE + Duration::from_secs(1)));
++    }
++
++    #[test]
++    fn manager_viewer_gets_private_close_channel_and_interactive_lifetime_flags() {
++        let mut command = Command::new("dfy");
++        add_manager_viewer_lifetime_args(&mut command);
++        let args: Vec<String> = command
++            .get_args()
++            .map(|arg| arg.to_string_lossy().into_owned())
++            .collect();
++        assert_eq!(args, ["--manager-close-channel", "--until-closed"]);
++    }
++
++    #[test]
++    fn close_request_frame_is_distinct_from_password_stdin() {
++        let mut framed_control = Vec::new();
++        write_viewer_close_request(&mut framed_control).expect("write private close frame");
++        assert_eq!(framed_control, [VIEWER_CLOSE_FRAME]);
++        assert!(!framed_control.starts_with(b"password\n"));
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn inherited_close_pipe_transmits_only_the_fixed_frame() {
++        let (mut reader, mut writer) = create_viewer_close_pipe().expect("create close pipe");
++        write_viewer_close_request(&mut writer).expect("write close request");
++        let mut frame = [0; 1];
++        reader.read_exact(&mut frame).expect("read close request");
++        assert_eq!(frame, [VIEWER_CLOSE_FRAME]);
++    }
++
++    #[test]
+     fn device_book_roundtrip_and_order() {
+         let path = temp_file("devices.toml");
+         let mut book = DeviceBook::load(&path).unwrap();
+--- a/crates/dfy-cli/Cargo.toml
++++ b/crates/dfy-cli/Cargo.toml
+@@ -58,6 +58,8 @@
+     "Win32_UI_Input_KeyboardAndMouse",
+     "Win32_System_LibraryLoader",
+     "Win32_System_Threading",
++    "Win32_System_Console",
++    "Win32_Storage_FileSystem",
+ ] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+--- a/crates/dfy-cli/src/main.rs
++++ b/crates/dfy-cli/src/main.rs
+@@ -20,6 +20,7 @@
+ mod host_lifecycle;
+ mod input_bridge;
+ mod input_capture;
++mod manager_close;
+ mod p2p_bridge;
+ mod real;
+ mod relay_bridge;
+@@ -305,6 +306,9 @@
+         /// 打开图形窗口显示远端画面（需要图形环境）
+         #[arg(long, default_value_t = false)]
+         ui: bool,
++        /// Private inherited close channel used only by Manager-launched Viewers.
++        #[arg(long, hide = true, default_value_t = false, requires_all = ["ui", "until_closed"])]
++        manager_close_channel: bool,
+         /// UI 窗口启动即全屏（配合 --ui）
+         #[arg(long, default_value_t = false)]
+         fullscreen: bool,
+@@ -397,6 +401,13 @@
+ fn main() -> Result<()> {
+     init_tracing();
+     let cli = Cli::parse();
++    let manager_close_signal = match &cli.command {
++        Command::View {
++            manager_close_channel: true,
++            ..
++        } => Some(manager_close::start_listener()?),
++        _ => None,
++    };
+     let runtime = tokio::runtime::Builder::new_multi_thread()
+         .enable_all()
+         .build()
+@@ -404,7 +415,7 @@
+ 
+     #[cfg(target_os = "macos")]
+     if let Command::View { ui: true, .. } = &cli.command {
+-        let opts = runtime.block_on(build_view_options(cli.command))?;
++        let opts = runtime.block_on(build_view_options(cli.command, manager_close_signal))?;
+         let config = dfy_ui::ViewerConfig::new("大肥鱼远程")
+             .with_stats(true)
+             .with_fullscreen(opts.fullscreen)
+@@ -429,18 +440,23 @@
+         };
+     }
+ 
+-    runtime.block_on(run_command(cli.command))
+-}
+-
+-async fn build_view_options(command: Command) -> Result<real::ViewOptions> {
++    runtime.block_on(run_command(cli.command, manager_close_signal))
++}
++
++async fn build_view_options(
++    command: Command,
++    manager_close: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
++) -> Result<real::ViewOptions> {
+     let Command::View {
+         addr,
+         password,
+         expect_fingerprint,
+         seconds,
++        until_closed,
+         save_first,
+         control,
+         ui,
++        manager_close_channel,
+         fullscreen,
+         clipboard,
+         relay,
+@@ -471,6 +487,10 @@
+     else {
+         anyhow::bail!("internal error: expected View command");
+     };
++    anyhow::ensure!(
++        manager_close_channel == manager_close.is_some() && manager_close_channel == until_closed,
++        "internal Manager close channel or lifetime mismatch"
++    );
+     let password = password.read()?;
+     let relay_options = build_relay(
+         relay,
+@@ -499,9 +519,11 @@
+         password,
+         expect_fingerprint: expect,
+         seconds,
++        until_closed,
+         save_first_frame: save_first,
+         control,
+         ui,
++        manager_close,
+         fullscreen,
+         clipboard,
+         audio_in,
+@@ -529,7 +551,10 @@
+     })
+ }
+ 
+-async fn run_command(command: Command) -> Result<()> {
++async fn run_command(
++    command: Command,
++    manager_close: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
++) -> Result<()> {
+     match command {
+         Command::Genkey { out } => genkey::run(&out),
+         Command::DemoAgent {
+@@ -703,7 +728,7 @@
+             .await
+         }
+         view @ Command::View { .. } => {
+-            let opts = build_view_options(view).await?;
++            let opts = build_view_options(view, manager_close).await?;
+             Box::pin(real::run_view(opts)).await.map(|_| ())
+         }
+     }
+@@ -1141,6 +1166,54 @@
+         .expect("profile selected");
+         assert_eq!(result.addr.to_string(), "127.0.0.1:21117");
+         let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn manager_close_channel_and_interactive_lifetime_are_paired_and_off_by_default() {
++        let ordinary = Cli::try_parse_from(["dfy", "view"]).expect("ordinary View parses");
++        let Command::View {
++            manager_close_channel,
++            until_closed,
++            seconds,
++            ..
++        } = ordinary.command
++        else {
++            panic!("expected View command");
++        };
++        assert!(!manager_close_channel);
++        assert!(!until_closed);
++        assert_eq!(seconds, 10);
++
++        assert!(Cli::try_parse_from(["dfy", "view", "--manager-close-channel"]).is_err());
++        assert!(Cli::try_parse_from(["dfy", "view", "--ui", "--until-closed"]).is_err());
++        assert!(Cli::try_parse_from([
++            "dfy",
++            "view",
++            "--ui",
++            "--manager-close-channel",
++            "--until-closed",
++            "--seconds",
++            "30"
++        ])
++        .is_err());
++        let manager = Cli::try_parse_from([
++            "dfy",
++            "view",
++            "--ui",
++            "--manager-close-channel",
++            "--until-closed",
++        ])
++        .expect("paired Manager-only UI flags parse");
++        let Command::View {
++            manager_close_channel,
++            until_closed,
++            ..
++        } = manager.command
++        else {
++            panic!("expected View command");
++        };
++        assert!(manager_close_channel);
++        assert!(until_closed);
+     }
+ 
+     #[test]
+--- a/crates/dfy-cli/src/real.rs
++++ b/crates/dfy-cli/src/real.rs
+@@ -6,11 +6,10 @@
+ //! 这是 MVP 的「能看见画面」验证路径：`dfy agent`（被控端）与 `dfy view`（主控端）。
+ //! 目前只传视频 DATAGRAM + 心跳；输入注入/剪贴板/文件会在此之上继续接。
+ 
++use std::future::Future;
+ use std::net::SocketAddr;
+ use std::path::PathBuf;
+-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+ use std::sync::atomic::{AtomicBool, Ordering};
+-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+ use std::sync::Arc;
+ #[cfg(target_os = "linux")]
+ use std::sync::Mutex;
+@@ -189,12 +188,16 @@
+     pub expect_fingerprint: Option<[u8; 32]>,
+     /// 观察多久（秒）。
+     pub seconds: u64,
++    /// Manager-only interactive lifetime; standalone runs remain finite.
++    pub until_closed: bool,
+     /// 保存第一帧解码结果为裸 BGRA（便于人工核对）。
+     pub save_first_frame: Option<PathBuf>,
+     /// 是否采集本地鼠标/键盘并发给 Agent（`--control` 开启；Windows/Linux X11）。
+     pub control: bool,
+     /// 打开图形窗口显示远端画面（`--ui`；Windows/Linux 需要图形环境）。
+     pub ui: bool,
++    /// Private Manager close signal carried on a separate inherited handle.
++    pub manager_close: Option<Arc<AtomicBool>>,
+     /// UI 窗口启动即全屏（`--fullscreen`，只在 `--ui` 时生效）。
+     pub fullscreen: bool,
+     /// 是否与 Agent 双向同步剪贴板（`--clipboard` 开启）。
+@@ -1250,6 +1253,50 @@
+     Ok((endpoint, conn, socket, welcome, chan))
+ }
+ 
++fn viewer_deadline(started: Instant, until_closed: bool, seconds: u64) -> Option<Instant> {
++    (!until_closed).then(|| started + Duration::from_secs(seconds.max(1)))
++}
++
++fn manager_close_requested(signal: Option<&Arc<AtomicBool>>) -> bool {
++    signal.is_some_and(|signal| signal.load(Ordering::Acquire))
++}
++
++async fn wait_for_manager_close(signal: Option<&Arc<AtomicBool>>) {
++    loop {
++        if manager_close_requested(signal) {
++            return;
++        }
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++}
++
++async fn race_manager_close<T>(
++    signal: Option<&Arc<AtomicBool>>,
++    future: impl Future<Output = T>,
++) -> Option<T> {
++    if manager_close_requested(signal) {
++        return None;
++    }
++    tokio::select! {
++        biased;
++        _ = wait_for_manager_close(signal) => None,
++        result = future => Some(result),
++    }
++}
++
++fn close_precreated_viewer(handle: Option<&dfy_ui::ViewerHandle>) {
++    if let Some(handle) = handle {
++        handle.close();
++    }
++}
++
++fn manager_stop_stats() -> ViewStats {
++    ViewStats {
++        end_reason: "manager_close_before_live_session",
++        ..ViewStats::default()
++    }
++}
++
+ pub async fn run_view(opts: ViewOptions) -> Result<ViewStats> {
+     run_view_with_ui(opts, None).await
+ }
+@@ -1259,92 +1306,106 @@
+     precreated_ui: Option<dfy_ui::ViewerHandle>,
+ ) -> Result<ViewStats> {
+     let tls = client_tls(opts.expect_fingerprint).context("构造客户端 TLS 失败")?;
+-    let mut initial_path = if opts.auto_path {
+-        opts.auto_initial_path.unwrap_or(PathKind::Direct)
+-    } else if opts.relay.is_some() {
+-        PathKind::Relay
+-    } else {
+-        PathKind::Direct
++    let manager_close = opts.manager_close.clone();
++    if manager_close_requested(manager_close.as_ref()) {
++        close_precreated_viewer(precreated_ui.as_ref());
++        return Ok(manager_stop_stats());
++    }
++    let connection_setup = async {
++        let mut initial_path = if opts.auto_path {
++            opts.auto_initial_path.unwrap_or(PathKind::Direct)
++        } else if opts.relay.is_some() {
++            PathKind::Relay
++        } else {
++            PathKind::Direct
++        };
++        if opts.auto_path {
++            anyhow::ensure!(
++                opts.relay.is_some(),
++                "--auto-path 需要 --relay 或 --relay-profile 作为备用路径"
++            );
++            anyhow::ensure!(!opts.p2p.is_some(), "--auto-path 暂不支持同时指定 --p2p");
++        }
++        let (endpoint, conn, relay_socket) = if opts.auto_path {
++            let pair = match open_view_path(&opts, tls.clone(), initial_path).await {
++                Ok(pair) => pair,
++                Err(error) if initial_path == PathKind::Direct && opts.relay.is_some() => {
++                    println!("[view] 直连不可用，自动改用中继：{error:#}");
++                    initial_path = PathKind::Relay;
++                    open_view_path(&opts, tls.clone(), PathKind::Relay).await?
++                }
++                Err(error) => return Err(error),
++            };
++            if initial_path == PathKind::Relay {
++                if let Some(relay) = opts.relay.as_ref() {
++                    println!(
++                        "[view] 已与中继 {} 配对（tag {}）",
++                        relay.addr,
++                        crate::relay_bridge::tag_hex(&relay.tag)
++                    );
++                }
++            }
++            pair
++        } else if let (Some(relay), Some(p2p)) = (opts.relay.as_ref(), opts.p2p.as_ref()) {
++            match crate::p2p_bridge::prepare("view", p2p).await {
++                Ok(handoff) => {
++                    println!(
++                        "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
++                        handoff.local_port,
++                        handoff.candidates.len(),
++                        handoff.nat_hint
++                    );
++                    initial_path = PathKind::Direct;
++                    let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
++                        .await
++                        .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
++                    (pair.0, pair.1, None)
++                }
++                Err(error) => {
++                    println!("[view] 直连穿透不可用，自动回退中继：{error:#}");
++                    initial_path = PathKind::Relay;
++                    let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
++                    println!(
++                        "[view] 已与中继 {} 配对（tag {}）",
++                        relay.addr,
++                        crate::relay_bridge::tag_hex(&relay.tag)
++                    );
++                    pair
++                }
++            }
++        } else if let Some(relay) = opts.relay.as_ref() {
++            let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
++            println!(
++                "[view] 已与中继 {} 配对（tag {}）",
++                relay.addr,
++                crate::relay_bridge::tag_hex(&relay.tag)
++            );
++            pair
++        } else if let Some(p2p) = opts.p2p.as_ref() {
++            let handoff = crate::p2p_bridge::prepare("view", p2p)
++                .await
++                .context("P2P 打洞失败")?;
++            println!(
++                "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
++                handoff.local_port,
++                handoff.candidates.len(),
++                handoff.nat_hint
++            );
++            let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
++                .await
++                .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
++            (pair.0, pair.1, None)
++        } else {
++            open_view_path(&opts, tls.clone(), PathKind::Direct).await?
++        };
++        Ok((initial_path, endpoint, conn, relay_socket))
+     };
+-    if opts.auto_path {
+-        anyhow::ensure!(
+-            opts.relay.is_some(),
+-            "--auto-path 需要 --relay 或 --relay-profile 作为备用路径"
+-        );
+-        anyhow::ensure!(!opts.p2p.is_some(), "--auto-path 暂不支持同时指定 --p2p");
+-    }
+-    let (mut endpoint, mut conn, mut relay_socket) = if opts.auto_path {
+-        let pair = match open_view_path(&opts, tls.clone(), initial_path).await {
+-            Ok(pair) => pair,
+-            Err(error) if initial_path == PathKind::Direct && opts.relay.is_some() => {
+-                println!("[view] 直连不可用，自动改用中继：{error:#}");
+-                initial_path = PathKind::Relay;
+-                open_view_path(&opts, tls.clone(), PathKind::Relay).await?
+-            }
+-            Err(error) => return Err(error),
+-        };
+-        if initial_path == PathKind::Relay {
+-            if let Some(relay) = opts.relay.as_ref() {
+-                println!(
+-                    "[view] 已与中继 {} 配对（tag {}）",
+-                    relay.addr,
+-                    crate::relay_bridge::tag_hex(&relay.tag)
+-                );
+-            }
+-        }
+-        pair
+-    } else if let (Some(relay), Some(p2p)) = (opts.relay.as_ref(), opts.p2p.as_ref()) {
+-        match crate::p2p_bridge::prepare("view", p2p).await {
+-            Ok(handoff) => {
+-                println!(
+-                    "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
+-                    handoff.local_port,
+-                    handoff.candidates.len(),
+-                    handoff.nat_hint
+-                );
+-                initial_path = PathKind::Direct;
+-                let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
+-                    .await
+-                    .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
+-                (pair.0, pair.1, None)
+-            }
+-            Err(error) => {
+-                println!("[view] 直连穿透不可用，自动回退中继：{error:#}");
+-                initial_path = PathKind::Relay;
+-                let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
+-                println!(
+-                    "[view] 已与中继 {} 配对（tag {}）",
+-                    relay.addr,
+-                    crate::relay_bridge::tag_hex(&relay.tag)
+-                );
+-                pair
+-            }
+-        }
+-    } else if let Some(relay) = opts.relay.as_ref() {
+-        let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
+-        println!(
+-            "[view] 已与中继 {} 配对（tag {}）",
+-            relay.addr,
+-            crate::relay_bridge::tag_hex(&relay.tag)
+-        );
+-        pair
+-    } else if let Some(p2p) = opts.p2p.as_ref() {
+-        let handoff = crate::p2p_bridge::prepare("view", p2p)
+-            .await
+-            .context("P2P 打洞失败")?;
+-        println!(
+-            "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
+-            handoff.local_port,
+-            handoff.candidates.len(),
+-            handoff.nat_hint
+-        );
+-        let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
+-            .await
+-            .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
+-        (pair.0, pair.1, None)
+-    } else {
+-        open_view_path(&opts, tls.clone(), PathKind::Direct).await?
++    let Some(connection_setup) = race_manager_close(manager_close.as_ref(), connection_setup).await
++    else {
++        close_precreated_viewer(precreated_ui.as_ref());
++        return Ok(manager_stop_stats());
+     };
++    let (initial_path, mut endpoint, mut conn, mut relay_socket) = connection_setup?;
+     println!(
+         "[view] 已连接 {}",
+         if initial_path == PathKind::Relay {
+@@ -1359,14 +1420,24 @@
+ 
+     let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+     let device_public_key = signing_key.verifying_key().to_bytes();
+-    let (welcome, chan) =     client_handshake(
+-        &conn,
+-        opts.password.expose(),
+-        "dfy-view",
+-        device_public_key.to_vec(),
+-    )
+-    .await
+-    .context("????")?;
++    let handshake = async {
++        client_handshake(
++            &conn,
++            opts.password.expose(),
++            "dfy-view",
++            device_public_key.to_vec(),
++        )
++        .await
++        .context("????")
++    };
++    let Some(handshake) = race_manager_close(manager_close.as_ref(), handshake).await else {
++        conn.close(0u32.into(), b"manager close before live session");
++        endpoint.close(0u32.into(), b"manager close before live session");
++        drop(relay_socket);
++        close_precreated_viewer(precreated_ui.as_ref());
++        return Ok(manager_stop_stats());
++    };
++    let (welcome, chan) = handshake?;
+     let mut session_welcome = welcome.clone();
+     let permissions = welcome.permission_bitmap;
+     anyhow::ensure!(
+@@ -1474,7 +1545,7 @@
+     let mut last_ui_lost = conn.stats().path.lost_packets;
+     let mut last_ui_sent = conn.stats().path.sent_packets;
+     let mut next_ui_stats = Instant::now() + Duration::from_millis(500);
+-    let deadline = Instant::now() + Duration::from_secs(opts.seconds.max(1));
++    let deadline = viewer_deadline(Instant::now(), opts.until_closed, opts.seconds);
+     let mut saved = false;
+     let mut next_ping = Instant::now();
+ 
+@@ -1595,12 +1666,22 @@
+         );
+     }
+ 
++    let mut manager_close_dispatched = false;
+     loop {
+-        if Instant::now() >= deadline {
++        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+             stats.end_reason = "duration";
+             break;
+         }
+         tokio::select! {
++                _ = wait_for_manager_close(manager_close.as_ref()), if !manager_close_dispatched => {
++                    manager_close_dispatched = true;
++                    stats.end_reason = "manager_close";
++                    if let Some(handle) = ui.as_ref() {
++                        handle.close();
++                    } else {
++                        break;
++                    }
++                }
+                 frame = rx.recv_ctrl() => {
+                     match frame {
+                         Ok(Some(env)) => match &env.body {
+@@ -1852,7 +1933,7 @@
+                             }
+                         }
+                         Some(ViewerEvent::Closed) => {
+-                            stats.end_reason = "ui_closed";
++                            stats.end_reason = if manager_close_dispatched { "manager_close" } else { "ui_closed" };
+                             break;
+                         }
+                         Some(ViewerEvent::ToggleControl) => {
+@@ -1874,7 +1955,7 @@
+                         }
+                         Some(ViewerEvent::ToggleFullscreen) => {}
+                         None => {
+-                            stats.end_reason = "ui_closed";
++                            stats.end_reason = if manager_close_dispatched { "manager_close" } else { "ui_closed" };
+                             break;
+                         }
+                     }
+@@ -2500,6 +2581,43 @@
+         assert!(!next_ui_input_enabled(true, true, true));
+         assert!(!next_ui_input_enabled(true, false, true));
+         assert!(!next_ui_input_enabled(true, true, false));
++    }
++
++    #[tokio::test]
++    async fn manager_close_cancels_pending_setup_before_live_session() {
++        let signal = Arc::new(AtomicBool::new(false));
++        let notify = Arc::clone(&signal);
++        std::thread::spawn(move || {
++            std::thread::sleep(Duration::from_millis(30));
++            notify.store(true, Ordering::Release);
++        });
++        let pending = std::future::pending::<Result<()>>();
++        let result = race_manager_close(Some(&signal), pending).await;
++        assert!(result.is_none());
++        assert_eq!(
++            manager_stop_stats().end_reason,
++            "manager_close_before_live_session"
++        );
++    }
++
++    #[test]
++    fn standalone_viewer_stays_finite_and_manager_viewer_waits_for_close() {
++        let started = Instant::now();
++        assert_eq!(
++            viewer_deadline(started, false, 10),
++            Some(started + Duration::from_secs(10))
++        );
++        assert_eq!(viewer_deadline(started, true, 10), None);
++        assert_eq!(
++            viewer_deadline(started, false, 0),
++            Some(started + Duration::from_secs(1))
++        );
++    }
++
++    #[test]
++    fn manager_close_does_not_grant_input_control() {
++        assert!(!initial_ui_input_enabled(false, true));
++        assert!(!initial_ui_input_enabled(false, false));
+     }
+ 
+     #[test]
+--- a/crates/dfy-cli/src/manager_close.rs
++++ b/crates/dfy-cli/src/manager_close.rs
+@@ -0,0 +1,102 @@
++#![allow(unsafe_code)]
++
++use std::sync::atomic::AtomicBool;
++use std::sync::Arc;
++
++#[cfg(not(windows))]
++use anyhow::bail;
++use anyhow::{Context, Result};
++
++pub const CLOSE_FRAME: u8 = 0x01;
++
++pub fn is_close_frame(frame: &[u8]) -> bool {
++    frame == [CLOSE_FRAME]
++}
++
++#[cfg(windows)]
++pub fn start_listener() -> Result<Arc<AtomicBool>> {
++    use std::fs::{File, OpenOptions};
++    use std::io::Read;
++    use std::os::windows::io::{AsRawHandle, FromRawHandle};
++    use std::sync::OnceLock;
++    use std::thread;
++    use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
++    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
++    use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_OUTPUT_HANDLE};
++    use windows::Win32::System::Threading::GetCurrentProcess;
++
++    static STDOUT_SINK: OnceLock<File> = OnceLock::new();
++
++    anyhow::ensure!(
++        STDOUT_SINK.get().is_none(),
++        "Manager close channel was already initialized"
++    );
++    let inherited = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }
++        .context("Manager close channel is unavailable")?;
++    anyhow::ensure!(
++        unsafe { GetFileType(inherited) } == FILE_TYPE_PIPE,
++        "Manager close channel must be an inherited pipe"
++    );
++    let process = unsafe { GetCurrentProcess() };
++    let mut duplicated = HANDLE::default();
++    unsafe {
++        DuplicateHandle(
++            process,
++            inherited,
++            process,
++            &mut duplicated,
++            0,
++            false,
++            DUPLICATE_SAME_ACCESS,
++        )
++    }
++    .context("Could not take Manager close handle")?;
++    let mut control = unsafe { File::from_raw_handle(duplicated.0) };
++    let sink = OpenOptions::new()
++        .write(true)
++        .open("NUL")
++        .context("Could not silence Manager child stdout")?;
++    unsafe { SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(sink.as_raw_handle())) }
++        .context("Could not redirect Manager child stdout")?;
++    STDOUT_SINK
++        .set(sink)
++        .map_err(|_| anyhow::anyhow!("Manager child stdout was already redirected"))?;
++
++    let requested = Arc::new(AtomicBool::new(false));
++    let notify = Arc::clone(&requested);
++    thread::Builder::new()
++        .name("dfy-manager-close".to_string())
++        .spawn(move || {
++            let mut frame = [0u8; 1];
++            // EOF means the owning Manager went away; close cleanly. Any malformed
++            // frame also fails closed. The channel carries no credential or command data.
++            let should_close = match control.read(&mut frame) {
++                Ok(1) => is_close_frame(&frame),
++                Ok(0) | Err(_) => true,
++                Ok(_) => false,
++            };
++            if should_close || !is_close_frame(&frame) {
++                notify.store(true, std::sync::atomic::Ordering::Release);
++            }
++        })
++        .context("Could not start Manager close reader")?;
++    Ok(requested)
++}
++
++#[cfg(not(windows))]
++pub fn start_listener() -> Result<Arc<AtomicBool>> {
++    bail!("Manager close channel is supported only on Windows")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn close_channel_accepts_only_the_single_fixed_frame() {
++        assert!(is_close_frame(&[CLOSE_FRAME]));
++        assert!(!is_close_frame(&[]));
++        assert!(!is_close_frame(&[CLOSE_FRAME, 0]));
++        assert!(!is_close_frame(b"password\n"));
++    }
++}

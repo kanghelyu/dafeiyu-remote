@@ -407,6 +407,25 @@ impl WindowsCapturer {
         crate::DxgiCapturer::monitors()
     }
 
+    /// Lists the monitors published by the Dafeiyu virtual display adapter, in
+    /// capture-index order.
+    ///
+    /// The filter is the adapter description Windows reports for each display
+    /// device (`Dafeiyu Virtual Display Adapter`), so it also finds outputs left
+    /// attached by a previous agent process.
+    pub fn virtual_display_monitors() -> Result<Vec<MonitorInfo>> {
+        let monitors = crate::DxgiCapturer::monitors_with_adapter_description()?;
+        Ok(monitors
+            .into_iter()
+            .filter(|(_, description)| {
+                description
+                    .to_ascii_lowercase()
+                    .contains("dafeiyu virtual display")
+            })
+            .map(|(monitor, _)| monitor)
+            .collect())
+    }
+
     /// Metadata for the selected monitor.
     pub fn monitor(&self) -> &MonitorInfo {
         match &self.backend {

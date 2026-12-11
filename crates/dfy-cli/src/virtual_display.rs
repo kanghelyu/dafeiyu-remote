@@ -11,6 +11,9 @@ const MAX_AGENT_DISPLAYS: u32 = 16;
 pub struct ManagedVirtualDisplays {
     backend: Box<dyn VirtualDisplayBackend>,
     ids: Vec<u32>,
+    /// How many of `ids` were already attached before this process started
+    /// (leftovers from a forced exit that were adopted instead of duplicated).
+    reused: u32,
     selected: u32,
 }
 
@@ -33,8 +36,60 @@ impl ManagedVirtualDisplays {
         if count > 1 && backend.capabilities() & capability::MULTI_MONITOR == 0 {
             bail!("当前虚拟显示后端不支持多个独立显示器");
         }
-        let mut ids = Vec::with_capacity(count as usize);
-        for index in 0..count {
+        // 上一次进程被强制结束（没有走 Drop）时，已经创建的扩展屏会继续挂在桌面上。
+        // 直接复用它们而不是再叠加第二块“额外的屏幕”：系统保留上次的排列与分辨率，
+        // 用户看到的仍是同一块扩展屏；退出时仍由本 lease 负责清理。
+        //
+        // 注意：名称提示只保存在创建它的进程内（`WinDriverBackend` 的 connection.names），
+        // 被强制结束后再启动时 list() 拿到的 name_hint 是空的，所以空名称必须视为遗留屏；
+        // 本后端的列表只包含我们自己驱动的虚拟屏，因此按“已连接”直接接管是安全的。
+        let prefix = if spec.name_hint.is_empty() {
+            "dfy-virtual".to_string()
+        } else {
+            spec.name_hint.clone()
+        };
+        let adopted: Vec<VirtualDisplayInfo> = backend
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|display| display.attached)
+            .filter(|display| {
+                let name = display.spec.name_hint.as_str();
+                name.is_empty() || name.starts_with(&prefix)
+            })
+            .take(count as usize)
+            .collect();
+        let mut ids: Vec<u32> = adopted.iter().map(|display| display.id).collect();
+        if !ids.is_empty() {
+            tracing::info!(
+                displays = ?ids,
+                "复用上次遗留的虚拟显示（异常退出后留下的扩展屏），不再叠加新屏"
+            );
+            // 让遗留屏回到本次请求的分辨率/刷新率/DPI，保证串流画面与采集端点一致。
+            for (index, display) in adopted.iter().enumerate() {
+                let mut wanted = spec.clone();
+                if wanted.name_hint.is_empty() {
+                    wanted.name_hint = format!("dfy-virtual-{}", index + 1);
+                } else {
+                    wanted.name_hint = format!("{}-{}", wanted.name_hint, index + 1);
+                }
+                wanted.validate()?;
+                if display.spec.width != wanted.width
+                    || display.spec.height != wanted.height
+                    || display.spec.refresh_hz != wanted.refresh_hz
+                    || display.spec.dpi != wanted.dpi
+                {
+                    backend.update(display.id, &wanted).with_context(|| {
+                        format!(
+                            "把遗留虚拟显示 {} 调整为 {}x{} 失败",
+                            display.id, wanted.width, wanted.height
+                        )
+                    })?;
+                }
+            }
+        }
+        let first_new = ids.len() as u32;
+        for index in first_new..count {
             let mut current = spec.clone();
             if current.name_hint.is_empty() {
                 current.name_hint = format!("dfy-virtual-{}", index + 1);
@@ -51,10 +106,12 @@ impl ManagedVirtualDisplays {
                 )
             })?);
         }
+        let reused = first_new;
         let selected = ids[selected as usize];
         Ok(Self {
             backend,
             ids,
+            reused,
             selected,
         })
     }
@@ -65,6 +122,19 @@ impl ManagedVirtualDisplays {
 
     pub fn selected_id(&self) -> u32 {
         self.selected
+    }
+
+    /// Number of displays adopted from a previous (crashed) agent process.
+    pub fn reused_count(&self) -> u32 {
+        self.reused
+    }
+
+    /// Index of the selected display inside [`Self::ids`].
+    pub fn selected_index(&self) -> usize {
+        self.ids
+            .iter()
+            .position(|id| *id == self.selected)
+            .unwrap_or(0)
     }
 
     pub fn refresh(&self) -> Result<VirtualDisplayInfo> {

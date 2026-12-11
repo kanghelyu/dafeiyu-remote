@@ -1,0 +1,2170 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1333,6 +1333,7 @@
+  "dfy-files",
+  "dfy-input",
+  "dfy-lifecycle",
++ "dfy-mcp",
+  "dfy-p2p",
+  "dfy-path",
+  "dfy-proto",
+@@ -1447,6 +1448,13 @@
+  "tracing-subscriber",
+  "windows 0.62.2",
+  "zeroize",
++]
++
++[[package]]
++name = "dfy-mcp"
++version = "0.2.2"
++dependencies = [
++ "serde_json",
+ ]
+ 
+ [[package]]
+
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -244,6 +244,16 @@
+ 窗口内 F11 全屏、Esc 关闭、`Ctrl+Alt+Shift+Q` 切换是否把输入发给远端。
+ 同一台机器上自测时，窗口里会看到「窗口套窗口」——这是自捕获递归（远端画面本身就包含这个窗口），
+ 不是渲染缺陷；要看真实效果请用两台机器，或把查看器窗口最小化后看 `--save-first` 落盘的帧。
++
++## 本地诊断 MCP（可选）
++
++`dfy mcp serve` 提供一个显式启用、只读的本地诊断端点，只使用进程的标准输入/输出（按行分隔的 JSON-RPC），不会随应用启动、不安装后台服务、不打开网络监听，也不读取路径、机器标识、会话、剪贴板、输入、凭据或配置。
++
++- 协议：仅实现已测试的 `2025-11-25` 生命周期；不支持无状态的新版生命周期。
++- 工具：初始化完成后只提供一个无参数只读工具 `get_diagnostics`，返回产品名、版本、传输方式（`stdio`）和访问级别（`diagnostics_only`）。
++- 边界：这是桌面 CLI 能力，Android 应用没有标准输入/输出入口，不在该能力范围内；独立 QA 助手 `dfy-mcp-qa` 仍只是合成数据自测工具，不是本命令。
++
++详见 [docs/LOCAL-MCP-DIAGNOSTICS.md](docs/LOCAL-MCP-DIAGNOSTICS.md)。
+ 
+ ## 项目状态（2026-11）
+ 
+
+diff --git a/crates/dfy-cli/Cargo.toml b/crates/dfy-cli/Cargo.toml
+--- a/crates/dfy-cli/Cargo.toml
++++ b/crates/dfy-cli/Cargo.toml
+@@ -31,6 +31,7 @@
+ dfy-session = { path = "../dfy-session" }
+ dfy-secrets.workspace = true
+ dfy-lifecycle.workspace = true
++dfy-mcp = { path = "../dfy-mcp" }
+ serde_json.workspace = true
+ serde.workspace = true
+ dfy-vdisplay = { path = "../dfy-vdisplay" }
+
+diff --git a/crates/dfy-cli/src/main.rs b/crates/dfy-cli/src/main.rs
+--- a/crates/dfy-cli/src/main.rs
++++ b/crates/dfy-cli/src/main.rs
+@@ -102,8 +102,19 @@
+     },
+ }
+ 
++#[derive(Debug, Clone, Subcommand)]
++enum McpAction {
++    /// Serve read-only diagnostics over this process's standard I/O.
++    Serve,
++}
++
+ #[derive(Debug, Subcommand)]
+ enum Command {
++    /// Start the opt-in local diagnostics MCP endpoint.
++    Mcp {
++        #[command(subcommand)]
++        action: McpAction,
++    },
+     /// 生成 Ed25519 设备密钥，打印 device key id（BLAKE3 前 16 字节 base32）
+     Genkey {
+         /// 输出目录（默认 .tmp/devkeys）
+@@ -399,8 +410,14 @@
+ }
+ 
+ fn main() -> Result<()> {
++    let cli = Cli::parse();
++    if let Command::Mcp {
++        action: McpAction::Serve,
++    } = &cli.command
++    {
++        return dfy_mcp::run_stdio().context("local MCP stdio server failed");
++    }
+     init_tracing();
+-    let cli = Cli::parse();
+     let manager_close_signal = match &cli.command {
+         Command::View {
+             manager_close_channel: true,
+@@ -569,6 +586,9 @@
+             seconds,
+         } => run_demo_client(&addr, password.read()?, expect_fingerprint, seconds).await,
+         Command::Selftest => Box::pin(demo::selftest()).await,
++        Command::Mcp {
++            action: McpAction::Serve,
++        } => unreachable!("MCP stdio is dispatched before Tokio runtime creation"),
+         Command::Wol {
+             mac,
+             broadcast,
+@@ -1020,6 +1040,18 @@
+     use super::*;
+ 
+     #[test]
++    fn mcp_serve_is_explicit_and_opt_in() {
++        let cli = Cli::try_parse_from(["dfy", "mcp", "serve"]).expect("parse MCP serve");
++        assert!(matches!(
++            cli.command,
++            Command::Mcp {
++                action: McpAction::Serve
++            }
++        ));
++        assert!(Cli::try_parse_from(["dfy", "mcp", "connect"]).is_err());
++    }
++
++    #[test]
+     fn host_commands_parse_with_global_config_and_safe_defaults() {
+         let cli = Cli::try_parse_from([
+             "dfy",
+
+diff --git a/crates/dfy-cli/src/real.rs b/crates/dfy-cli/src/real.rs
+--- a/crates/dfy-cli/src/real.rs
++++ b/crates/dfy-cli/src/real.rs
+@@ -2309,6 +2309,14 @@
+         .send_ctrl(&dfy_proto::Envelope::bye(dfy_proto::BYE_NORMAL))
+         .await;
+     let _ = tx.finish();
++    // 先等对端确认收到 Bye（以及它前面的 control 数据），再关闭连接；否则
++    // CONNECTION_CLOSE 会丢弃还没被确认的流数据，被控端只会记成 ctrl_closed。
++    if tokio::time::timeout(Duration::from_millis(800), tx.finished_by_peer())
++        .await
++        .is_err()
++    {
++        debug!("等待对端确认 Bye 超时，继续关闭连接");
++    }
+     conn.close(0u32.into(), b"view done");
+     if let Some(handle) = ui.take() {
+         handle.close();
+
+diff --git a/crates/dfy-manager/Cargo.toml b/crates/dfy-manager/Cargo.toml
+--- a/crates/dfy-manager/Cargo.toml
++++ b/crates/dfy-manager/Cargo.toml
+@@ -9,6 +9,21 @@
+ [[bin]]
+ name = "dfy-manager"
+ path = "src/main.rs"
++
++[[bin]]
++name = "dfy-manager-handle-probe"
++path = "src/bin/handle_list_probe.rs"
++required-features = ["windows-handle-list-tests"]
++test = false
++bench = false
++
++[[test]]
++name = "windows_handle_list"
++path = "tests/windows_handle_list.rs"
++required-features = ["windows-handle-list-tests"]
++
++[features]
++windows-handle-list-tests = []
+ 
+ [dependencies]
+ anyhow.workspace = true
+@@ -37,5 +52,9 @@
+ windows = { version = "0.62", features = [
+     "Win32_Foundation",
+     "Win32_Security",
++    "Win32_Storage_FileSystem",
++    "Win32_System_Console",
+     "Win32_System_Pipes",
++    "Win32_System_SystemInformation",
++    "Win32_System_Threading",
+ ] }
+
+diff --git a/crates/dfy-manager/src/main.rs b/crates/dfy-manager/src/main.rs
+--- a/crates/dfy-manager/src/main.rs
++++ b/crates/dfy-manager/src/main.rs
+@@ -3,10 +3,12 @@
+ #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+ 
+ use std::fs;
+-use std::io::{self, BufRead, Read, Write};
++use std::io::{self, BufRead, Write};
+ use std::net::SocketAddr;
+ use std::path::{Path, PathBuf};
+-use std::process::{Child, Command, Stdio};
++#[cfg(not(windows))]
++use std::process::Child;
++use std::process::{Command, Stdio};
+ use std::sync::{mpsc, Arc};
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
+@@ -26,6 +28,16 @@
+ use rand::{distributions::Alphanumeric, Rng, RngCore};
+ use serde::{Deserialize, Serialize};
+ use zeroize::{Zeroize, Zeroizing};
++
++mod process_command;
++#[cfg(windows)]
++mod windows_spawn;
++use process_command::DfyCommand;
++
++#[cfg(windows)]
++type ManagedProcess = windows_spawn::Child;
++#[cfg(not(windows))]
++type ManagedProcess = Child;
+ 
+ const APP_TITLE: &str = "大肥鱼远程";
+ 
+@@ -641,7 +653,7 @@
+ const VIEWER_CLOSE_GRACE: Duration = Duration::from_secs(3);
+ const VIEWER_CLOSE_FRAME: u8 = 0x01;
+ 
+-fn add_manager_viewer_lifetime_args(command: &mut Command) {
++fn add_manager_viewer_lifetime_args(command: &mut DfyCommand) {
+     command.args(["--manager-close-channel", "--until-closed"]);
+ }
+ 
+@@ -689,7 +701,7 @@
+ 
+ struct ManagedChild {
+     id: u64,
+-    child: Child,
++    child: ManagedProcess,
+     kind: ChildKind,
+     label: String,
+     last_output: String,
+@@ -1626,54 +1638,66 @@
+ 
+     fn spawn_dfy(
+         &mut self,
+-        mut command: Command,
++        mut command: DfyCommand,
+         password: &str,
+         kind: ChildKind,
+         label: &str,
+     ) -> Result<()> {
+         validate_password(password)?;
+-        configure_command(&mut command);
+         #[cfg(windows)]
+-        let (close_reader, close_request) = if matches!(&kind, ChildKind::Viewer { .. }) {
+-            let (reader, writer) = create_viewer_close_pipe()?;
+-            add_manager_viewer_lifetime_args(&mut command);
+-            (Some(reader), Some(writer))
+-        } else {
+-            (None, None)
++        let (mut child, mut child_stdin, child_stderr, close_request) = {
++            let with_close_channel = matches!(&kind, ChildKind::Viewer { .. });
++            if with_close_channel {
++                add_manager_viewer_lifetime_args(&mut command);
++            }
++            let spawned = windows_spawn::spawn(&command, with_close_channel)
++                .with_context(|| format!("启动 {} 失败", command.program.display()))?;
++            (
++                spawned.child,
++                Box::new(spawned.stdin) as Box<dyn Write + Send>,
++                Box::new(spawned.stderr) as Box<dyn io::Read + Send>,
++                spawned.close_request,
++            )
+         };
+         #[cfg(not(windows))]
+-        let (close_reader, close_request): (Option<fs::File>, Option<fs::File>) = (None, None);
+-        command
+-            .stdin(Stdio::piped())
+-            .stdout(close_reader.map_or_else(Stdio::null, Stdio::from))
+-            .stderr(Stdio::piped());
+-        let mut child = command
+-            .spawn()
+-            .with_context(|| format!("启动 {} 失败", self.dfy_path.display()))?;
++        let (mut child, mut child_stdin, child_stderr, close_request) = {
++            let mut process = Command::new(&command.program);
++            process
++                .args(&command.args)
++                .stdin(Stdio::piped())
++                .stdout(Stdio::null())
++                .stderr(Stdio::piped());
++            configure_command(&mut process);
++            let mut child = spawn_command(&mut process)
++                .with_context(|| format!("启动 {} 失败", command.program.display()))?;
++            let stdin = child.stdin.take().context("无法打开口令输入管道")?;
++            let stderr = child.stderr.take().context("无法打开错误输出管道")?;
++            (
++                child,
++                Box::new(stdin) as Box<dyn Write + Send>,
++                Box::new(stderr) as Box<dyn io::Read + Send>,
++                None,
++            )
++        };
+         let id = self.next_child_id;
+         self.next_child_id = self.next_child_id.saturating_add(1);
+         let input = Zeroizing::new(format!("{password}\n"));
+-        let write_result = child
+-            .stdin
+-            .take()
+-            .context("无法打开口令输入管道")?
+-            .write_all(input.as_bytes());
++        let write_result = child_stdin.write_all(input.as_bytes());
++        drop(child_stdin);
+         if let Err(err) = write_result {
+             let _ = child.kill();
+             let _ = child.wait();
+             bail!("写入会话口令失败：{err}");
+         }
+-        if let Some(stderr) = child.stderr.take() {
+-            let tx = self.tx.clone();
+-            std::thread::spawn(move || {
+-                let reader = io::BufReader::new(stderr);
+-                for line in reader.lines().map_while(Result::ok) {
+-                    if tx.send(ManagerEvent::ChildOutput { id, line }).is_err() {
+-                        break;
+-                    }
++        let tx = self.tx.clone();
++        std::thread::spawn(move || {
++            let reader = io::BufReader::new(child_stderr);
++            for line in reader.lines().map_while(Result::ok) {
++                if tx.send(ManagerEvent::ChildOutput { id, line }).is_err() {
++                    break;
+                 }
+-            });
+-        }
++            }
++        });
+         self.children.push(ManagedChild {
+             id,
+             child,
+@@ -1849,7 +1873,7 @@
+     request: &ViewerRequest,
+     relay_config: &Path,
+     relay_id: Option<&str>,
+-) -> Result<Command> {
++) -> Result<DfyCommand> {
+     let addr = normalize_addr(&request.addr)?;
+     if !request.fingerprint.is_empty() {
+         validate_fingerprint(&request.fingerprint)?;
+@@ -1860,7 +1884,7 @@
+             bail!("没有可用的中继档案");
+         }
+     }
+-    let mut command = Command::new(dfy);
++    let mut command = DfyCommand::new(dfy);
+     command.args(["view", "--ui", "--password-stdin"]);
+     if request.request_control {
+         command.arg("--control");
+@@ -1891,14 +1915,14 @@
+     request: &AgentRequest,
+     relay_config: &Path,
+     relay_id: Option<&str>,
+-) -> Result<Command> {
++) -> Result<DfyCommand> {
+     if request.use_relay {
+         validate_relay_tag(&request.relay_tag)?;
+         if relay_id.is_none() {
+             bail!("没有可用的中继档案");
+         }
+     }
+-    let mut command = Command::new(dfy);
++    let mut command = DfyCommand::new(dfy);
+     command.args(["agent", "--password-stdin"]);
+     command.arg("--host").arg(&request.host);
+     command.arg("--port").arg(request.port.to_string());
+@@ -2038,7 +2062,7 @@
+         .stdin(Stdio::piped())
+         .stdout(Stdio::piped())
+         .stderr(Stdio::piped());
+-    let mut child = command.spawn().context("保存后台 Host 配置失败")?;
++    let mut child = spawn_command(&mut command).context("保存后台 Host 配置失败")?;
+     let input = Zeroizing::new(format!("{}\n", options.password.get()));
+     if let Err(err) = child
+         .stdin
+@@ -2064,7 +2088,7 @@
+     let mut command = Command::new(dfy);
+     command.args(["host", "--config"]).arg(config).args(action);
+     configure_command(&mut command);
+-    let output = command.output().context("执行后台 Host 命令失败")?;
++    let output = command_output(&mut command).context("执行后台 Host 命令失败")?;
+     if !output.status.success() {
+         let detail = if output.stderr.is_empty() {
+             String::from_utf8_lossy(&output.stdout).trim().to_string()
+@@ -2083,7 +2107,7 @@
+         .arg(config)
+         .args(["status", "--json"]);
+     configure_command(&mut command);
+-    let output = command.output().context("读取后台 Host 状态失败")?;
++    let output = command_output(&mut command).context("读取后台 Host 状态失败")?;
+     if !output.status.success() {
+         bail!("读取后台 Host 状态失败");
+     }
+@@ -2127,39 +2151,6 @@
+     }
+ }
+ 
+-#[cfg(windows)]
+-fn create_viewer_close_pipe() -> Result<(fs::File, fs::File)> {
+-    use std::os::windows::io::FromRawHandle;
+-    use windows::Win32::Foundation::{
+-        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+-    };
+-    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+-    use windows::Win32::System::Pipes::CreatePipe;
+-
+-    let mut read_handle = HANDLE::default();
+-    let mut write_handle = HANDLE::default();
+-    let attributes = SECURITY_ATTRIBUTES {
+-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+-        lpSecurityDescriptor: std::ptr::null_mut(),
+-        bInheritHandle: true.into(),
+-    };
+-    unsafe {
+-        CreatePipe(&mut read_handle, &mut write_handle, Some(&attributes), 0)?;
+-    }
+-    if let Err(error) =
+-        unsafe { SetHandleInformation(write_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+-    {
+-        unsafe {
+-            let _ = CloseHandle(read_handle);
+-            let _ = CloseHandle(write_handle);
+-        }
+-        return Err(error.into());
+-    }
+-    let reader = unsafe { fs::File::from_raw_handle(read_handle.0) };
+-    let writer = unsafe { fs::File::from_raw_handle(write_handle.0) };
+-    Ok((reader, writer))
+-}
+-
+ fn configure_command(command: &mut Command) {
+     #[cfg(windows)]
+     {
+@@ -2168,6 +2159,23 @@
+     }
+     #[cfg(not(windows))]
+     let _ = command;
++}
++
++fn spawn_command(command: &mut Command) -> io::Result<std::process::Child> {
++    #[cfg(windows)]
++    let _spawn_guard = windows_spawn::process_spawn_lock()?;
++    command.spawn()
++}
++
++fn command_output(command: &mut Command) -> io::Result<std::process::Output> {
++    // `wait_with_output` only returns captured bytes when the child's stdio is
++    // piped; without this the Host status query silently parsed empty output and
++    // the UI showed "EOF while parsing a value at line 1 column 0".
++    command
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped());
++    spawn_command(command)?.wait_with_output()
+ }
+ 
+ fn validate_password(password: &str) -> Result<()> {
+@@ -5032,9 +5040,26 @@
+         assert!(!state.force_due(start + VIEWER_CLOSE_GRACE + Duration::from_secs(1)));
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn command_output_captures_child_stdout() {
++        // Regression: `spawn` + `wait_with_output` without `Stdio::piped` returned
++        // an empty stdout, so the Host status query failed with a bare serde EOF
++        // error on the first launch of a fresh profile.
++        let mut command = Command::new("cmd.exe");
++        command.args(["/C", "echo", "dfy-manager-status-probe"]);
++        let output = command_output(&mut command).expect("run cmd.exe");
++        assert!(output.status.success(), "cmd.exe failed: {output:?}");
++        assert!(
++            String::from_utf8_lossy(&output.stdout).contains("dfy-manager-status-probe"),
++            "child stdout was not captured: {:?}",
++            output.stdout
++        );
++    }
++
+     #[test]
+     fn manager_viewer_gets_private_close_channel_and_interactive_lifetime_flags() {
+-        let mut command = Command::new("dfy");
++        let mut command = DfyCommand::new(Path::new("dfy"));
+         add_manager_viewer_lifetime_args(&mut command);
+         let args: Vec<String> = command
+             .get_args()
+@@ -5049,16 +5074,6 @@
+         write_viewer_close_request(&mut framed_control).expect("write private close frame");
+         assert_eq!(framed_control, [VIEWER_CLOSE_FRAME]);
+         assert!(!framed_control.starts_with(b"password\n"));
+-    }
+-
+-    #[cfg(windows)]
+-    #[test]
+-    fn inherited_close_pipe_transmits_only_the_fixed_frame() {
+-        let (mut reader, mut writer) = create_viewer_close_pipe().expect("create close pipe");
+-        write_viewer_close_request(&mut writer).expect("write close request");
+-        let mut frame = [0; 1];
+-        reader.read_exact(&mut frame).expect("read close request");
+-        assert_eq!(frame, [VIEWER_CLOSE_FRAME]);
+     }
+ 
+     #[test]
+
+diff --git a/crates/dfy-transport/src/ctrl.rs b/crates/dfy-transport/src/ctrl.rs
+--- a/crates/dfy-transport/src/ctrl.rs
++++ b/crates/dfy-transport/src/ctrl.rs
+@@ -58,6 +58,18 @@
+     /// 半关闭发送方向（`FIN`）。
+     pub fn finish(&mut self) -> Result<()> {
+         self.send.finish().context("关闭 control 发送方向失败")
++    }
++
++    /// 等待对端确认已收到 `finish()` 之前的全部 control 流数据。
++    ///
++    /// 主动关闭连接前必须等这一步：`Connection::close` 会立即发送
++    /// CONNECTION_CLOSE，丢弃尚未被确认的流数据，对端就只能看到传输层断开，
++    /// 读不到已经排队的最后一帧（例如 `Bye`）。
++    pub async fn finished_by_peer(&self) -> Result<()> {
++        match self.send.stopped().await {
++            Ok(_) => Ok(()),
++            Err(err) => Err(err).context("等待 control 流对端确认失败"),
++        }
+     }
+ 
+     /// 对端连接句柄（用于主动关闭连接）。
+
+diff --git a/crates/dfy-ui/src/overlay_text.rs b/crates/dfy-ui/src/overlay_text.rs
+--- a/crates/dfy-ui/src/overlay_text.rs
++++ b/crates/dfy-ui/src/overlay_text.rs
+@@ -227,6 +227,50 @@
+     }
+ 
+     #[test]
++    fn bundled_font_covers_every_glyph_used_by_the_ui() {
++        // The font is a Noto Sans SC subset; a character missing from it renders
++        // as a blank box-free gap (e.g. "省流" silently became "流"). Scan the
++        // crate's own sources so a newly added label cannot ship unreadable.
++        let mut characters = std::collections::BTreeSet::new();
++        let mut pending = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
++        while let Some(directory) = pending.pop() {
++            let Ok(entries) = std::fs::read_dir(&directory) else {
++                continue;
++            };
++            for entry in entries.flatten() {
++                let path = entry.path();
++                if path.is_dir() {
++                    pending.push(path);
++                    continue;
++                }
++                if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
++                    continue;
++                }
++                let Ok(source) = std::fs::read_to_string(&path) else {
++                    continue;
++                };
++                characters.extend(
++                    source
++                        .chars()
++                        .filter(|character| !character.is_ascii() && !character.is_whitespace()),
++                );
++            }
++        }
++        assert!(!characters.is_empty(), "no non-ASCII UI characters found");
++        let missing: Vec<char> = characters
++            .into_iter()
++            .filter(|character| {
++                let glyph = rasterize(*character, 16);
++                glyph.alpha.iter().all(|alpha| *alpha == 0)
++            })
++            .collect();
++        assert!(
++            missing.is_empty(),
++            "bundled UI font is missing glyphs: {missing:?}"
++        );
++    }
++
++    #[test]
+     fn truncation_fits_and_preserves_short_text() {
+         assert_eq!(truncate("连接状态", 14, 400.0), "连接状态");
+         let long = truncate("一条很长的中继服务器名称", 14, 60.0);
+
+diff --git a/crates/dfy-ui/src/picture_editor.rs b/crates/dfy-ui/src/picture_editor.rs
+--- a/crates/dfy-ui/src/picture_editor.rs
++++ b/crates/dfy-ui/src/picture_editor.rs
+@@ -176,13 +176,13 @@
+ 
+ pub fn hint_text(hint: Hint) -> &'static str {
+     match hint {
+-        Hint::NoSession => "µùáΣ╝ÜΦ»¥",
+-        Hint::HostControlDenied => "Σ╕╗µ£║Σ╕ìσàüΦ«╕τö╗Φ┤¿µÄºσê╢",
+-        Hint::WaitingForConfig => "τ¡ëσ╛à VideoConfig",
+-        Hint::InvalidDraft => "Φ»╖µ▒éσÇ╝Σ╕ìσ«îµò┤µêûΦ╢àσç║Φîâσ¢┤",
+-        Hint::Cooldown => "Σ╕èµ¼íµÅÉΣ║ñσå╖σì┤Σ╕¡",
+-        Hint::PendingNoAck => "σ╖▓µÅÉΣ║ñ∩╝¢µùáσà│Φüöτí«Φ«ñ",
+-        Hint::Ready => "σÅ»µÅÉΣ║ñ",
++        Hint::NoSession => "无会话",
++        Hint::HostControlDenied => "主机不允许画质控制",
++        Hint::WaitingForConfig => "等待 VideoConfig",
++        Hint::InvalidDraft => "请求值不完整或超出范围",
++        Hint::Cooldown => "上次提交冷却中",
++        Hint::PendingNoAck => "已提交；无关联确认",
++        Hint::Ready => "可提交",
+     }
+ }
+ 
+
+diff --git a/packaging/common.sh b/packaging/common.sh
+--- a/packaging/common.sh
++++ b/packaging/common.sh
+@@ -38,6 +38,7 @@
+   install -m 0644 "$root/README.md" "$root/LICENSE" "$destination/"
+   install -m 0644 "$root/spec/DFYP-v1.md" "$destination/"
+   install -m 0644 "$root/deploy/README.md" "$destination/relay-deployment.md"
++  install -m 0644 "$root/docs/LOCAL-MCP-DIAGNOSTICS.md" "$destination/"
+ }
+ 
+ write_build_info() {
+
+diff --git a/crates/dfy-cli/tests/mcp_stdio_smoke.py b/crates/dfy-cli/tests/mcp_stdio_smoke.py
+new file mode 100644
+--- /dev/null
++++ b/crates/dfy-cli/tests/mcp_stdio_smoke.py
+@@ -0,0 +1,127 @@
++#!/usr/bin/env python3
++"""Offline real-pipe smoke test for the packaged `dfy mcp serve` command."""
++import json
++import queue
++import subprocess
++import sys
++import threading
++
++PROTOCOL = "2025-11-25"
++LIMIT = 16 * 1024
++if len(sys.argv) != 2:
++    raise SystemExit("usage: mcp_stdio_smoke.py PATH_TO_DFY")
++
++
++def start(binary):
++    proc = subprocess.Popen([binary, "mcp", "serve"], stdin=subprocess.PIPE,
++                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++    lines = queue.Queue()
++    def pump():
++        for line in proc.stdout:
++            lines.put(line)
++        lines.put(None)
++    threading.Thread(target=pump, daemon=True).start()
++    proc._mcp_lines = lines
++    return proc
++
++
++def send(proc, method, params, request_id=None, notification=False):
++    message = {"jsonrpc": "2.0", "method": method}
++    if params is not None:
++        message["params"] = params
++    if not notification:
++        message["id"] = request_id
++    proc.stdin.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
++    proc.stdin.flush()
++    if notification:
++        return None
++    line = proc._mcp_lines.get(timeout=8)
++    assert line is not None, "unexpected EOF"
++    response = json.loads(line)
++    assert response.get("id") == request_id, (response, request_id)
++    return response
++
++
++def close_clean(proc):
++    try:
++        proc.stdin.close()
++    except BrokenPipeError:
++        pass
++    assert proc._mcp_lines.get(timeout=8) is None, "unexpected extra stdout line"
++    assert proc.wait(timeout=8) == 0
++    stderr = proc.stderr.read()
++    assert stderr == b"", stderr.decode(errors="replace")
++
++proc = start(sys.argv[1])
++try:
++    early = send(proc, "tools/list", None, 1)
++    assert early["error"]["code"] == -32000
++    init = send(proc, "initialize", {
++        "protocolVersion": PROTOCOL,
++        "capabilities": {
++            "roots": {"listChanged": True}, "sampling": {},
++            "experimental": {"private": "SYNTHETIC_EXPERIMENTAL_MARKER"},
++        },
++        "clientInfo": {"name": "offline-smoke", "title": "SYNTHETIC_CLIENT_TITLE_MARKER", "version": "1"},
++    }, 2)
++    assert init["result"]["protocolVersion"] == PROTOCOL
++    assert init["result"]["serverInfo"]["version"] == "0.2.2"
++    assert init["result"]["capabilities"] == {"tools": {}}
++    assert "SYNTHETIC_CLIENT_TITLE_MARKER" not in json.dumps(init)
++    assert "SYNTHETIC_EXPERIMENTAL_MARKER" not in json.dumps(init)
++    send(proc, "notifications/initialized", None, notification=True)
++    assert send(proc, "ping", None, 3)["result"] == {}
++    listed = send(proc, "tools/list", None, 4)["result"]["tools"]
++    assert [tool["name"] for tool in listed] == ["get_diagnostics"]
++    assert listed[0]["inputSchema"] == {"type": "object", "properties": {}, "additionalProperties": False}
++    assert listed[0]["annotations"] == {"readOnlyHint": True, "openWorldHint": False}
++    result = send(proc, "tools/call", {"name": "get_diagnostics", "arguments": {}}, 5)
++    report = json.loads(result["result"]["content"][0]["text"])
++    assert report == {"product": "Dafeiyu", "version": "0.2.2", "transport": "stdio", "access": "diagnostics_only"}
++    assert set(report) == {"product", "version", "transport", "access"}
++    secret = "SYNTHETIC_DENY_MARKER"
++    for i, method, params in [
++        (6, "tools/call", {"name": "get_diagnostics", "arguments": {"path": secret}}),
++        (7, "tools/call", {"name": "forward", "arguments": {"token": secret}}),
++        (8, "tools/call", {"name": "get_diagnostics", "arguments": {}, "path": secret}),
++        (9, "tools/call", {"name": "get_diagnostics", "arguments": {"shell": secret}}),
++        (10, "unlisted/network", {"url": secret}),
++    ]:
++        rejected = send(proc, method, params, i)
++        assert "error" in rejected, rejected
++        assert secret not in json.dumps(rejected)
++    unsupported = send(proc, "initialize", {
++        "protocolVersion": "2026-07-28", "capabilities": {},
++        "clientInfo": {"name": "offline-smoke", "version": "1"},
++    }, 11)
++    assert unsupported["error"]["code"] == -32602
++    malformed_experimental = send(proc, "initialize", {
++        "protocolVersion": PROTOCOL, "capabilities": {"experimental": "not-an-object"},
++        "clientInfo": {"name": "offline-smoke", "version": "1"},
++    }, 12)
++    assert malformed_experimental["error"]["code"] == -32602
++    assert "not-an-object" not in json.dumps(malformed_experimental)
++    send(proc, "notifications/unknown", {"token": secret}, notification=True)
++    proc.stdin.write(b"{broken\n")
++    proc.stdin.flush()
++    parse_error = json.loads(proc._mcp_lines.get(timeout=8))
++    assert parse_error["error"]["code"] == -32700
++    close_clean(proc)
++finally:
++    if proc.poll() is None:
++        proc.kill()
++        proc.wait()
++
++# Exercise the overlong-frame shutdown through a second real process.
++proc = start(sys.argv[1])
++try:
++    proc.stdin.write(b" " * (LIMIT + 1) + b"\n")
++    proc.stdin.flush()
++    too_long = json.loads(proc._mcp_lines.get(timeout=8))
++    assert too_long["error"]["code"] == -32600
++    close_clean(proc)
++finally:
++    if proc.poll() is None:
++        proc.kill()
++        proc.wait()
++print("PASS: packaged CLI stdio, 2025-11-25 init, fixed tool, negative calls, bounded framing, clean stderr")
+
+diff --git a/crates/dfy-manager/src/bin/handle_list_probe.rs b/crates/dfy-manager/src/bin/handle_list_probe.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/dfy-manager/src/bin/handle_list_probe.rs
+@@ -0,0 +1,95 @@
++#[cfg(windows)]
++fn main() {
++    use std::io::{Read, Write};
++    use std::os::windows::io::{FromRawHandle, IntoRawHandle, RawHandle};
++
++    use windows::Win32::Foundation::{GetHandleInformation, HANDLE};
++    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR, FILE_TYPE_PIPE};
++    use windows::Win32::System::Console::{
++        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
++    };
++
++    const OK: &[u8] = b"HANDLE_PROBE_OK\n";
++    const FAIL: &[u8] = b"HANDLE_PROBE_FAILED\n";
++
++    let result = (|| -> Result<(), ()> {
++        let mut args = std::env::args_os().skip(1);
++        let mode = args.next().ok_or(())?;
++        let sentinel = args
++            .next()
++            .and_then(|arg| arg.to_string_lossy().parse::<usize>().ok())
++            .ok_or(())?;
++        if args.next().as_deref()
++            != Some(std::ffi::OsStr::new(
++                "synthetic \"quoted\" argument ending\\",
++            ))
++            || args.next().is_some()
++        {
++            return Err(());
++        }
++
++        let sentinel = HANDLE(sentinel as *mut _);
++        let mut flags = 0;
++        if unsafe { GetHandleInformation(sentinel, &mut flags) }.is_ok() {
++            return Err(());
++        }
++
++        let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.map_err(|_| ())?;
++        let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.map_err(|_| ())?;
++        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.map_err(|_| ())?;
++        if stdin.is_invalid() || stdout.is_invalid() || stderr.is_invalid() {
++            return Err(());
++        }
++        if unsafe { GetFileType(stdin) } != FILE_TYPE_PIPE
++            || unsafe { GetFileType(stderr) } != FILE_TYPE_PIPE
++        {
++            return Err(());
++        }
++
++        let mut password = Vec::new();
++        std::io::stdin()
++            .read_to_end(&mut password)
++            .map_err(|_| ())?;
++        if password != b"synthetic-password-probe\n" {
++            return Err(());
++        }
++
++        if mode == "--close-pipe" {
++            if unsafe { GetFileType(stdout) } != FILE_TYPE_PIPE {
++                return Err(());
++            }
++            let mut control = unsafe { std::fs::File::from_raw_handle(stdout.0 as RawHandle) };
++            let mut frame = [0u8; 1];
++            control.read_exact(&mut frame).map_err(|_| ())?;
++            if frame != [1] {
++                let _ = control.into_raw_handle();
++                return Err(());
++            }
++            let mut extra = [0u8; 1];
++            if control.read(&mut extra).map_err(|_| ())? != 0 {
++                let _ = control.into_raw_handle();
++                return Err(());
++            }
++            let _ = control.into_raw_handle();
++        } else if mode == "--nul" {
++            if unsafe { GetFileType(stdout) } != FILE_TYPE_CHAR {
++                return Err(());
++            }
++        } else {
++            return Err(());
++        }
++
++        let _ = stderr;
++        Ok(())
++    })();
++
++    if result.is_ok() {
++        let _ = std::io::stderr().write_all(OK);
++        std::process::exit(0);
++    }
++    let _ = std::io::stderr().write_all(FAIL);
++    std::process::exit(1);
++}
++
++#[cfg(not(windows))]
++fn main() {}
+
+diff --git a/crates/dfy-manager/src/process_command.rs b/crates/dfy-manager/src/process_command.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/dfy-manager/src/process_command.rs
+@@ -0,0 +1,45 @@
++use std::ffi::{OsStr, OsString};
++use std::path::{Path, PathBuf};
++
++/// A typed executable plus its arguments. Keeping this separate from
++/// `std::process::Command` lets Windows use STARTUPINFOEX without serializing
++/// credentials or arguments through a shell.
++#[derive(Debug, Clone)]
++pub(crate) struct DfyCommand {
++    pub(crate) program: PathBuf,
++    pub(crate) args: Vec<OsString>,
++}
++
++impl DfyCommand {
++    pub(crate) fn new(program: &Path) -> Self {
++        Self {
++            program: program.to_path_buf(),
++            args: Vec::new(),
++        }
++    }
++
++    pub(crate) fn arg(&mut self, value: impl AsRef<OsStr>) -> &mut Self {
++        self.args.push(value.as_ref().to_os_string());
++        self
++    }
++
++    #[allow(dead_code)]
++    pub(crate) fn args<I, S>(&mut self, values: I) -> &mut Self
++    where
++        I: IntoIterator<Item = S>,
++        S: AsRef<OsStr>,
++    {
++        self.args.extend(
++            values
++                .into_iter()
++                .map(|value| value.as_ref().to_os_string()),
++        );
++        self
++    }
++
++    #[cfg(test)]
++    #[allow(dead_code)]
++    pub(crate) fn get_args(&self) -> impl Iterator<Item = &OsStr> {
++        self.args.iter().map(OsString::as_os_str)
++    }
++}
+
+diff --git a/crates/dfy-manager/src/windows_spawn.rs b/crates/dfy-manager/src/windows_spawn.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/dfy-manager/src/windows_spawn.rs
+@@ -0,0 +1,462 @@
++use crate::process_command::DfyCommand;
++use std::alloc::{alloc, dealloc, Layout};
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::mem::{size_of, size_of_val};
++use std::os::windows::ffi::{OsStrExt, OsStringExt};
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::path::{Path, PathBuf};
++use std::ptr::NonNull;
++use std::sync::{Mutex, MutexGuard};
++
++use windows::core::{PCWSTR, PWSTR};
++use windows::Win32::Foundation::{
++    GetHandleInformation, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, STILL_ACTIVE,
++    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
++};
++use windows::Win32::Storage::FileSystem::GetFileAttributesW;
++use windows::Win32::System::Pipes::CreatePipe;
++use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
++use windows::Win32::System::Threading::{
++    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
++    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
++    WaitForSingleObject, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
++    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++    STARTF_USESTDHANDLES, STARTUPINFOEXW,
++};
++
++fn windows_error(operation: &str, error: windows::core::Error) -> io::Error {
++    io::Error::other(format!(
++        "{operation} failed (HRESULT 0x{:08X})",
++        error.code().0 as u32
++    ))
++}
++
++static PROCESS_SPAWN_LOCK: Mutex<()> = Mutex::new(());
++
++pub(crate) fn process_spawn_lock() -> io::Result<MutexGuard<'static, ()>> {
++    PROCESS_SPAWN_LOCK
++        .lock()
++        .map_err(|_| io::Error::other("process spawn lock was poisoned"))
++}
++
++pub(crate) struct SpawnedChild {
++    pub(crate) child: Child,
++    pub(crate) stdin: File,
++    pub(crate) stderr: File,
++    pub(crate) close_request: Option<File>,
++}
++
++pub(crate) struct Child {
++    process: OwnedHandle,
++    #[allow(dead_code)]
++    id: u32,
++    status: Option<std::process::ExitStatus>,
++}
++
++impl Child {
++    #[allow(dead_code)]
++    pub(crate) fn id(&self) -> u32 {
++        self.id
++    }
++
++    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
++        if let Some(status) = self.status {
++            return Ok(Some(status));
++        }
++        match unsafe { WaitForSingleObject(raw_handle(&self.process), 0) } {
++            WAIT_OBJECT_0 => self.read_status().map(Some),
++            WAIT_TIMEOUT => Ok(None),
++            WAIT_FAILED => Err(io::Error::last_os_error()),
++            _ => Err(io::Error::other("unexpected process wait result")),
++        }
++    }
++
++    pub(crate) fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
++        if let Some(status) = self.status {
++            return Ok(status);
++        }
++        match unsafe { WaitForSingleObject(raw_handle(&self.process), INFINITE) } {
++            WAIT_OBJECT_0 => self.read_status(),
++            WAIT_FAILED => Err(io::Error::last_os_error()),
++            _ => Err(io::Error::other("unexpected process wait result")),
++        }
++    }
++
++    pub(crate) fn kill(&mut self) -> io::Result<()> {
++        if self.try_wait()?.is_some() {
++            return Ok(());
++        }
++        unsafe { TerminateProcess(raw_handle(&self.process), 1) }
++            .map_err(|error| windows_error("TerminateProcess", error))
++    }
++
++    fn read_status(&mut self) -> io::Result<std::process::ExitStatus> {
++        let mut code = STILL_ACTIVE.0 as u32;
++        unsafe { GetExitCodeProcess(raw_handle(&self.process), &mut code as *mut u32) }
++            .map_err(|error| windows_error("GetExitCodeProcess", error))?;
++        let status = std::os::windows::process::ExitStatusExt::from_raw(code);
++        self.status = Some(status);
++        Ok(status)
++    }
++}
++
++pub(crate) fn spawn(command: &DfyCommand, with_close_channel: bool) -> io::Result<SpawnedChild> {
++    let spawn_guard = process_spawn_lock()?;
++
++    // CreatePipe starts with both ends noninheritable. Only the three child
++    // standard handles are marked inheritable and listed below.
++    let (stdin, stdin_child) = create_pipe(ChildPipeEnd::Reader)?;
++    let (stderr, stderr_child) = create_pipe(ChildPipeEnd::Writer)?;
++    let (close_request, stdout_child, stdout_null) = if with_close_channel {
++        let (writer, reader) = create_pipe(ChildPipeEnd::Reader)?;
++        (Some(writer), Some(reader), None)
++    } else {
++        let null = OpenOptions::new()
++            .write(true)
++            .open("NUL")
++            .map_err(|error| io::Error::new(error.kind(), format!("open NUL: {error}")))?;
++        set_inheritable(raw_file_handle(&null))?;
++        (None, None, Some(null))
++    };
++    let stdout_handle = stdout_child
++        .as_ref()
++        .map(raw_handle)
++        .or_else(|| stdout_null.as_ref().map(raw_file_handle))
++        .ok_or_else(|| io::Error::other("missing explicit child stdout handle"))?;
++    let stdin_handle = raw_handle(&stdin_child);
++    let stderr_handle = raw_handle(&stderr_child);
++    for handle in [stdin_handle, stdout_handle, stderr_handle] {
++        ensure_inheritable(handle)?;
++    }
++    ensure_not_inheritable(raw_file_handle(&stdin))?;
++    ensure_not_inheritable(raw_file_handle(&stderr))?;
++    if let Some(writer) = &close_request {
++        ensure_not_inheritable(raw_file_handle(writer))?;
++    }
++
++    let handles = [stdin_handle, stdout_handle, stderr_handle];
++    let attribute_list = AttributeList::new(&handles)?;
++    let mut startup = STARTUPINFOEXW::default();
++    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
++    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++    startup.StartupInfo.hStdInput = stdin_handle;
++    startup.StartupInfo.hStdOutput = stdout_handle;
++    startup.StartupInfo.hStdError = stderr_handle;
++    startup.lpAttributeList = attribute_list.as_raw();
++
++    // Resolve bare names using Rust Command's order (app directory, system
++    // directories, then PATH) before CreateProcessW. A NULL lpApplicationName
++    // would also search the current directory, which Rust does not do unless
++    // it appears in PATH and could shadow the intended dfy.exe.
++    let resolved_program = resolve_program_path(&command.program)?;
++    let application = wide_nul(resolved_program.as_os_str())?;
++    let mut command_line = build_command_line(command)?;
++    let mut process_info = PROCESS_INFORMATION::default();
++    unsafe {
++        CreateProcessW(
++            PCWSTR(application.as_ptr()),
++            Some(PWSTR(command_line.as_mut_ptr())),
++            None,
++            None,
++            true,
++            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
++            None,
++            PCWSTR::null(),
++            &startup.StartupInfo,
++            &mut process_info,
++        )
++    }
++    .map_err(|error| windows_error("CreateProcessW", error))?;
++
++    // CreateProcessW copied the listed handles. Close the child-side copies
++    // before releasing the lock so a simultaneous Manager spawn cannot inherit
++    // them from the parent process.
++    let child = unsafe { OwnedHandle::from_raw_handle(process_info.hProcess.0) };
++    let thread = unsafe { OwnedHandle::from_raw_handle(process_info.hThread.0) };
++    let id = process_info.dwProcessId;
++    drop(thread);
++    drop(attribute_list);
++    drop(stdin_child);
++    drop(stderr_child);
++    drop(stdout_child);
++    drop(stdout_null);
++    drop(spawn_guard);
++
++    Ok(SpawnedChild {
++        child: Child {
++            process: child,
++            id,
++            status: None,
++        },
++        stdin,
++        stderr,
++        close_request,
++    })
++}
++
++enum ChildPipeEnd {
++    Reader,
++    Writer,
++}
++
++fn create_pipe(child_end: ChildPipeEnd) -> io::Result<(File, OwnedHandle)> {
++    let mut read_handle = HANDLE::default();
++    let mut write_handle = HANDLE::default();
++    unsafe { CreatePipe(&mut read_handle, &mut write_handle, None, 0) }
++        .map_err(|error| windows_error("CreatePipe", error))?;
++
++    let read = unsafe { OwnedHandle::from_raw_handle(read_handle.0) };
++    let write = unsafe { OwnedHandle::from_raw_handle(write_handle.0) };
++    match child_end {
++        ChildPipeEnd::Reader => {
++            set_inheritable(raw_handle(&read))?;
++            ensure_not_inheritable(raw_handle(&write))?;
++            Ok((File::from(write), read))
++        }
++        ChildPipeEnd::Writer => {
++            set_inheritable(raw_handle(&write))?;
++            ensure_not_inheritable(raw_handle(&read))?;
++            Ok((File::from(read), write))
++        }
++    }
++}
++
++fn set_inheritable(handle: HANDLE) -> io::Result<()> {
++    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
++        .map_err(|error| windows_error("SetHandleInformation", error))
++}
++
++fn ensure_inheritable(handle: HANDLE) -> io::Result<()> {
++    let flags = handle_flags(handle)?;
++    if flags & HANDLE_FLAG_INHERIT.0 == 0 {
++        return Err(io::Error::other("child standard handle is not inheritable"));
++    }
++    Ok(())
++}
++
++fn ensure_not_inheritable(handle: HANDLE) -> io::Result<()> {
++    let flags = handle_flags(handle)?;
++    if flags & HANDLE_FLAG_INHERIT.0 != 0 {
++        return Err(io::Error::other("parent handle unexpectedly inheritable"));
++    }
++    Ok(())
++}
++
++fn handle_flags(handle: HANDLE) -> io::Result<u32> {
++    if handle.is_invalid() {
++        return Err(io::Error::other("invalid standard handle"));
++    }
++    let mut flags = 0;
++    unsafe { GetHandleInformation(handle, &mut flags) }
++        .map_err(|error| windows_error("GetHandleInformation", error))?;
++    Ok(flags)
++}
++
++struct AttributeList {
++    storage: NonNull<u8>,
++    layout: Layout,
++    initialized: bool,
++}
++
++impl AttributeList {
++    fn new(handles: &[HANDLE]) -> io::Result<Self> {
++        let mut bytes = 0usize;
++        // The sizing call is expected to fail while returning the required
++        // size. It must not be treated as an initialized attribute list.
++        let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut bytes) };
++        if bytes == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let layout = Layout::from_size_align(bytes, 16)
++            .map_err(|_| io::Error::other("invalid process attribute-list size"))?;
++        let storage = NonNull::new(unsafe { alloc(layout) })
++            .ok_or_else(|| io::Error::other("allocate process attribute list failed"))?;
++        if let Err(error) = unsafe {
++            InitializeProcThreadAttributeList(
++                Some(LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_ptr().cast())),
++                1,
++                None,
++                &mut bytes,
++            )
++        } {
++            unsafe { dealloc(storage.as_ptr(), layout) };
++            return Err(windows_error("InitializeProcThreadAttributeList", error));
++        }
++        let result = Self {
++            storage,
++            layout,
++            initialized: true,
++        };
++        unsafe {
++            UpdateProcThreadAttribute(
++                result.as_raw(),
++                0,
++                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
++                Some(handles.as_ptr().cast()),
++                size_of_val(handles),
++                None,
++                None,
++            )
++        }
++        .map_err(|error| windows_error("UpdateProcThreadAttribute", error))?;
++        Ok(result)
++    }
++
++    fn as_raw(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
++        LPPROC_THREAD_ATTRIBUTE_LIST(self.storage.as_ptr().cast())
++    }
++}
++
++impl Drop for AttributeList {
++    fn drop(&mut self) {
++        if self.initialized {
++            unsafe { DeleteProcThreadAttributeList(self.as_raw()) };
++            self.initialized = false;
++        }
++        unsafe { dealloc(self.storage.as_ptr(), self.layout) };
++    }
++}
++
++fn wide_nul(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
++    let mut wide: Vec<u16> = value.encode_wide().collect();
++    if wide.contains(&0) {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Windows path or argument contains NUL",
++        ));
++    }
++    wide.push(0);
++    Ok(wide)
++}
++
++fn build_command_line(command: &DfyCommand) -> io::Result<Vec<u16>> {
++    let mut result = Vec::new();
++    append_quoted(&mut result, command.program.as_os_str())?;
++    for argument in &command.args {
++        result.push(b' ' as u16);
++        append_quoted(&mut result, argument)?;
++    }
++    result.push(0);
++    Ok(result)
++}
++
++fn resolve_program_path(program: &Path) -> io::Result<PathBuf> {
++    let encoded: Vec<u16> = program.as_os_str().encode_wide().collect();
++    if encoded
++        .iter()
++        .any(|unit| *unit == b'\\' as u16 || *unit == b'/' as u16 || *unit == b':' as u16)
++    {
++        return Ok(program.to_path_buf());
++    }
++    if encoded.is_empty() {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "program name is empty",
++        ));
++    }
++
++    let mut file_name = program.as_os_str().to_os_string();
++    if !encoded.contains(&(b'.' as u16)) {
++        file_name.push(".exe");
++    }
++
++    // Match std::process::Command's Windows search order for a bare name:
++    // manager executable directory, system directory, Windows directory,
++    // then inherited PATH. The current directory is deliberately excluded.
++    let mut directories = Vec::new();
++    if let Ok(current_exe) = std::env::current_exe() {
++        if let Some(directory) = current_exe.parent() {
++            directories.push(directory.to_path_buf());
++        }
++    }
++    if let Some(directory) = read_directory(|buffer| unsafe {
++        GetSystemDirectoryW(Some(buffer))
++    }) {
++        directories.push(directory);
++    }
++    if let Some(directory) = read_directory(|buffer| unsafe {
++        GetWindowsDirectoryW(Some(buffer))
++    }) {
++        directories.push(directory);
++    }
++    if let Some(path) = std::env::var_os("PATH") {
++        directories.extend(std::env::split_paths(&path).filter(|path| !path.as_os_str().is_empty()));
++    }
++
++    for directory in directories {
++        let candidate = directory.join(&file_name);
++        if program_exists(&candidate) {
++            return Ok(candidate);
++        }
++    }
++    Err(io::Error::new(
++        io::ErrorKind::NotFound,
++        "program was not found in the Windows executable search paths",
++    ))
++}
++
++fn read_directory(mut get_directory: impl FnMut(&mut [u16]) -> u32) -> Option<PathBuf> {
++    let mut buffer = vec![0u16; 260];
++    for _ in 0..2 {
++        let length = get_directory(&mut buffer) as usize;
++        if length == 0 {
++            return None;
++        }
++        if length < buffer.len() {
++            buffer.truncate(length);
++            while buffer.last() == Some(&0) {
++                buffer.pop();
++            }
++            return Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer)));
++        }
++        if length >= 32_768 {
++            return None;
++        }
++        buffer.resize(length + 1, 0);
++    }
++    None
++}
++
++fn program_exists(path: &Path) -> bool {
++    let Ok(wide) = wide_nul(path.as_os_str()) else {
++        return false;
++    };
++    unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) != u32::MAX }
++}
++
++fn append_quoted(output: &mut Vec<u16>, argument: &std::ffi::OsStr) -> io::Result<()> {
++    let value: Vec<u16> = argument.encode_wide().collect();
++    if value.contains(&0) {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Windows argument contains NUL",
++        ));
++    }
++    output.push(b'"' as u16);
++    let mut slashes = 0usize;
++    for unit in value {
++        if unit == b'\\' as u16 {
++            slashes += 1;
++        } else if unit == b'"' as u16 {
++            output.extend(std::iter::repeat(b'\\' as u16).take(slashes * 2 + 1));
++            output.push(unit);
++            slashes = 0;
++        } else {
++            output.extend(std::iter::repeat(b'\\' as u16).take(slashes));
++            output.push(unit);
++            slashes = 0;
++        }
++    }
++    output.extend(std::iter::repeat(b'\\' as u16).take(slashes * 2));
++    output.push(b'"' as u16);
++    Ok(())
++}
++
++fn raw_handle(handle: &OwnedHandle) -> HANDLE {
++    HANDLE(handle.as_raw_handle() as *mut _)
++}
++
++fn raw_file_handle(file: &File) -> HANDLE {
++    HANDLE(file.as_raw_handle() as *mut _)
++}
+
+diff --git a/crates/dfy-manager/tests/windows_handle_list.rs b/crates/dfy-manager/tests/windows_handle_list.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/dfy-manager/tests/windows_handle_list.rs
+@@ -0,0 +1,205 @@
++#![cfg(windows)]
++
++#[path = "../src/process_command.rs"]
++mod process_command;
++#[path = "../src/windows_spawn.rs"]
++mod windows_spawn;
++
++use std::io::{Read, Write};
++use std::os::windows::ffi::OsStrExt;
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
++use std::path::Path;
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++
++use process_command::DfyCommand;
++use windows::core::{PCWSTR, PWSTR};
++use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_TIMEOUT};
++use windows::Win32::Security::SECURITY_ATTRIBUTES;
++use windows::Win32::System::Threading::{
++    CreateEventW, CreateProcessW, GetCurrentProcess, GetProcessHandleCount, WaitForSingleObject,
++    CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
++};
++
++const SYNTHETIC_PASSWORD: &[u8] = b"synthetic-password-probe\n";
++const CLOSE_REQUEST: &[u8] = &[1];
++const CHILD_OK: &[u8] = b"HANDLE_PROBE_OK\n";
++
++struct ChildGuard(Option<windows_spawn::Child>);
++
++impl ChildGuard {
++    fn process(&mut self) -> &mut windows_spawn::Child {
++        self.0.as_mut().expect("child guard is armed")
++    }
++
++    fn disarm(&mut self) {
++        self.0.take();
++    }
++}
++
++impl Drop for ChildGuard {
++    fn drop(&mut self) {
++        if let Some(child) = &mut self.0 {
++            let _ = child.kill();
++            let _ = child.wait();
++        }
++    }
++}
++
++#[test]
++fn explicit_handle_list_and_failed_spawn_cleanup() {
++    let sentinel = create_inheritable_event();
++    let sentinel_value = sentinel.as_raw_handle() as usize;
++    assert_handle_is_inheritable(sentinel.as_raw_handle() as RawHandle);
++    assert_eq!(
++        unsafe { WaitForSingleObject(raw(&sentinel), 0) },
++        WAIT_TIMEOUT
++    );
++
++    let probe = Path::new(env!("CARGO_BIN_EXE_dfy-manager-handle-probe"));
++    run_probe(probe, "--close-pipe", sentinel_value, true);
++    run_probe(probe, "--nul", sentinel_value, false);
++
++    let missing_exe = std::env::temp_dir().join(format!(
++        "dfy-manager-missing-{}-{}.exe",
++        std::process::id(),
++        SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_nanos()
++    ));
++    assert!(
++        !missing_exe.exists(),
++        "failure path must be a missing executable"
++    );
++    // Prime the native first-failure path outside the launcher before taking
++    // the baseline; then the count detects handles retained by repeated
++    // failures through the exact wrapper under test.
++    warm_create_process_error(&missing_exe);
++    let before = process_handle_count();
++    for _ in 0..3 {
++        let mut command = DfyCommand::new(&missing_exe);
++        command.arg("--probe");
++        let error = windows_spawn::spawn(&command, false)
++            .err()
++            .expect("missing executable must fail to start");
++        assert!(error.to_string().contains("CreateProcessW"));
++    }
++    let after = process_handle_count();
++    assert_eq!(after, before, "failed launches leaked parent handles");
++    assert_eq!(
++        unsafe { WaitForSingleObject(raw(&sentinel), 0) },
++        WAIT_TIMEOUT
++    );
++}
++
++fn run_probe(program: &Path, mode: &str, sentinel: usize, with_close: bool) {
++    let mut command = DfyCommand::new(program);
++    command
++        .arg(mode)
++        .arg(sentinel.to_string())
++        .arg("synthetic \"quoted\" argument ending\\");
++    let spawned = windows_spawn::spawn(&command, with_close).expect("spawn synthetic probe");
++    let windows_spawn::SpawnedChild {
++        child,
++        mut stdin,
++        mut stderr,
++        mut close_request,
++    } = spawned;
++    let mut child = ChildGuard(Some(child));
++    stdin
++        .write_all(SYNTHETIC_PASSWORD)
++        .expect("send synthetic stdin payload");
++    drop(stdin);
++    if let Some(mut request) = close_request.take() {
++        request
++            .write_all(CLOSE_REQUEST)
++            .expect("send close-control frame");
++        drop(request);
++    }
++
++    let deadline = Instant::now() + Duration::from_secs(10);
++    let status = loop {
++        if let Some(status) = child.process().try_wait().expect("poll synthetic child") {
++            break status;
++        }
++        assert!(Instant::now() < deadline, "synthetic child timed out");
++        std::thread::sleep(Duration::from_millis(10));
++    };
++    child.disarm();
++    let mut output = Vec::new();
++    stderr
++        .read_to_end(&mut output)
++        .expect("read fixed synthetic result marker");
++    assert!(
++        status.success(),
++        "synthetic child exit status: {status:?}, marker={output:?}"
++    );
++    assert_eq!(output, CHILD_OK);
++}
++
++fn create_inheritable_event() -> OwnedHandle {
++    let mut events = Vec::with_capacity(128);
++    for _ in 0..128 {
++        events.push(create_event());
++    }
++    let sentinel = events.pop().expect("created synthetic sentinel");
++    drop(events);
++    sentinel
++}
++
++fn create_event() -> OwnedHandle {
++    let attrs = SECURITY_ATTRIBUTES {
++        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
++        lpSecurityDescriptor: std::ptr::null_mut(),
++        bInheritHandle: true.into(),
++    };
++    let event = unsafe { CreateEventW(Some(&attrs), true, false, PCWSTR::null()) }
++        .expect("create synthetic sentinel event");
++    unsafe { OwnedHandle::from_raw_handle(event.0 as RawHandle) }
++}
++
++fn assert_handle_is_inheritable(handle: RawHandle) {
++    let mut flags = 0;
++    unsafe { GetHandleInformation(HANDLE(handle as *mut _), &mut flags) }
++        .expect("read sentinel flags");
++    assert_ne!(flags & HANDLE_FLAG_INHERIT.0, 0);
++}
++
++fn process_handle_count() -> u32 {
++    let mut count = 0;
++    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }
++        .expect("count current process handles");
++    count
++}
++
++fn warm_create_process_error(path: &Path) {
++    let mut application: Vec<u16> = path.as_os_str().encode_wide().collect();
++    application.push(0);
++    let mut command_line = vec![b'"' as u16];
++    command_line.extend(application.iter().copied().take(application.len() - 1));
++    command_line.extend([b'"' as u16, 0]);
++    let mut startup = STARTUPINFOW::default();
++    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
++    let mut info = PROCESS_INFORMATION::default();
++    let result = unsafe {
++        CreateProcessW(
++            PCWSTR(application.as_ptr()),
++            Some(PWSTR(command_line.as_mut_ptr())),
++            None,
++            None,
++            false,
++            CREATE_NO_WINDOW,
++            None,
++            PCWSTR::null(),
++            &startup,
++            &mut info,
++        )
++    };
++    assert!(result.is_err(), "warm-up executable must not exist");
++    assert!(info.hProcess.is_invalid());
++    assert!(info.hThread.is_invalid());
++}
++
++fn raw(handle: &OwnedHandle) -> HANDLE {
++    HANDLE(handle.as_raw_handle() as *mut _)
++}
+
+diff --git a/crates/dfy-mcp/Cargo.toml b/crates/dfy-mcp/Cargo.toml
+new file mode 100644
+--- /dev/null
++++ b/crates/dfy-mcp/Cargo.toml
+@@ -0,0 +1,10 @@
++[package]
++name = "dfy-mcp"
++description = "Dafeiyu local diagnostics MCP stdio core"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++rust-version.workspace = true
++
++[dependencies]
++serde_json.workspace = true
+
+diff --git a/crates/dfy-mcp/src/lib.rs b/crates/dfy-mcp/src/lib.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/dfy-mcp/src/lib.rs
+@@ -0,0 +1,547 @@
++//! Minimal local-stdio MCP surface for fixed, non-sensitive build diagnostics.
++use serde_json::{json, Map, Value};
++use std::io::{self, BufRead, Read, Write};
++
++const PROTOCOL_VERSION: &str = "2025-11-25";
++const SERVER_NAME: &str = "dafeiyu-local-diagnostics";
++const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
++const MAX_LINE_BYTES: usize = 16 * 1024;
++const ERR_PARSE: i64 = -32700;
++const ERR_INVALID_REQUEST: i64 = -32600;
++const ERR_METHOD_NOT_FOUND: i64 = -32601;
++const ERR_INVALID_PARAMS: i64 = -32602;
++const ERR_NOT_INITIALIZED: i64 = -32000;
++
++#[derive(Default)]
++struct ServerState {
++    initialized: bool,
++    ready: bool,
++}
++
++#[derive(Clone, Copy)]
++struct RpcError {
++    code: i64,
++    message: &'static str,
++}
++
++/// Run the opt-in MCP server over the process's standard input and output only.
++pub fn run_stdio() -> io::Result<()> {
++    let stdin = io::stdin();
++    let stdout = io::stdout();
++    let mut reader = stdin.lock();
++    let mut writer = io::BufWriter::new(stdout.lock());
++    serve(&mut reader, &mut writer)
++}
++
++fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
++    let mut state = ServerState::default();
++    loop {
++        let mut line = Vec::with_capacity(MAX_LINE_BYTES + 1);
++        let count = {
++            let mut limited = (&mut *reader).take((MAX_LINE_BYTES + 1) as u64);
++            limited.read_until(b'\n', &mut line)?
++        };
++        if count == 0 {
++            break;
++        }
++        if line.len() > MAX_LINE_BYTES {
++            write_json_line(writer, &error_value(Value::Null, invalid_request()))?;
++            break;
++        }
++        if let Some(response) = process_line(&line, &mut state) {
++            write_json_line(writer, &response)?;
++        }
++    }
++    writer.flush()
++}
++
++fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
++    let encoded = serde_json::to_vec(value)
++        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "JSON encoding failed"))?;
++    writer.write_all(&encoded)?;
++    writer.write_all(b"\n")?;
++    writer.flush()
++}
++
++fn process_line(raw: &[u8], state: &mut ServerState) -> Option<Value> {
++    let mut end = raw.len();
++    if raw.last() == Some(&b'\n') {
++        end -= 1;
++    }
++    if end > 0 && raw[end - 1] == b'\r' {
++        end -= 1;
++    }
++    let value = match serde_json::from_slice::<Value>(&raw[..end]) {
++        Ok(value) => value,
++        Err(_) => {
++            return Some(error_value(
++                Value::Null,
++                RpcError {
++                    code: ERR_PARSE,
++                    message: "Parse error",
++                },
++            ))
++        }
++    };
++    handle_value(value, state)
++}
++
++fn handle_value(value: Value, state: &mut ServerState) -> Option<Value> {
++    let Some(object) = value.as_object() else {
++        return Some(error_value(Value::Null, invalid_request()));
++    };
++    let id = match request_id(object) {
++        Ok(id) => id,
++        Err(()) => return Some(error_value(Value::Null, invalid_request())),
++    };
++    if object
++        .keys()
++        .any(|key| !matches!(key.as_str(), "jsonrpc" | "method" | "params" | "id"))
++    {
++        return respond(id, invalid_request());
++    }
++    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
++        return respond(id, invalid_request());
++    }
++    let Some(method) = object.get("method").and_then(Value::as_str) else {
++        return respond(id, invalid_request());
++    };
++    if method == "notifications/initialized" {
++        if id.is_some() {
++            return Some(error_value(id.unwrap(), invalid_request()));
++        }
++        if state.initialized && optional_empty_object(object.get("params")) {
++            state.ready = true;
++        }
++        return None;
++    }
++    let Some(id) = id else {
++        // JSON-RPC notifications never receive a response and cannot invoke tools.
++        return None;
++    };
++    let params = object.get("params").unwrap_or(&Value::Null);
++    match method {
++        "initialize" => initialize(params, state, id),
++        "ping" => {
++            if !require_ready(state) {
++                return Some(error_value(id, not_initialized()));
++            }
++            if !optional_empty_object(object.get("params")) {
++                return Some(error_value(id, invalid_params()));
++            }
++            Some(result_value(id, json!({})))
++        }
++        "tools/list" => {
++            if !require_ready(state) {
++                return Some(error_value(id, not_initialized()));
++            }
++            if !optional_empty_object(object.get("params")) {
++                return Some(error_value(id, invalid_params()));
++            }
++            Some(result_value(id, json!({"tools": tool_list()})))
++        }
++        "tools/call" => {
++            if !require_ready(state) {
++                return Some(error_value(id, not_initialized()));
++            }
++            call_tool(params, id)
++        }
++        _ => Some(error_value(
++            id,
++            RpcError {
++                code: ERR_METHOD_NOT_FOUND,
++                message: "Method not found",
++            },
++        )),
++    }
++}
++
++fn request_id(object: &Map<String, Value>) -> Result<Option<Value>, ()> {
++    match object.get("id") {
++        None | Some(Value::Null) => Ok(None),
++        Some(id @ Value::String(_)) => Ok(Some(id.clone())),
++        Some(id @ Value::Number(number)) if number.is_i64() || number.is_u64() => {
++            Ok(Some(id.clone()))
++        }
++        _ => Err(()),
++    }
++}
++
++fn respond(id: Option<Value>, error: RpcError) -> Option<Value> {
++    id.map(|id| error_value(id, error))
++}
++
++fn initialize(params: &Value, state: &mut ServerState, id: Value) -> Option<Value> {
++    let Some(object) = params.as_object() else {
++        return Some(error_value(id, invalid_params()));
++    };
++    if object.len() != 3
++        || object.keys().any(|key| {
++            !matches!(
++                key.as_str(),
++                "protocolVersion" | "capabilities" | "clientInfo"
++            )
++        })
++    {
++        return Some(error_value(id, invalid_params()));
++    }
++    if object.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION) {
++        return Some(error_value(id, invalid_params()));
++    }
++    let Some(capabilities) = object.get("capabilities").and_then(Value::as_object) else {
++        return Some(error_value(id, invalid_params()));
++    };
++    if capabilities.keys().any(|key| {
++        !matches!(
++            key.as_str(),
++            "roots" | "sampling" | "elicitation" | "tasks" | "experimental"
++        )
++    }) || capabilities.values().any(|value| !value.is_object())
++    {
++        return Some(error_value(id, invalid_params()));
++    }
++    let Some(client) = object.get("clientInfo").and_then(Value::as_object) else {
++        return Some(error_value(id, invalid_params()));
++    };
++    if client.keys().any(|key| {
++        !matches!(
++            key.as_str(),
++            "name" | "title" | "version" | "description" | "icons" | "websiteUrl"
++        )
++    }) || client.get("name").and_then(Value::as_str).is_none()
++        || client.get("version").and_then(Value::as_str).is_none()
++        || client.get("title").is_some_and(|value| !value.is_string())
++        || client
++            .get("description")
++            .is_some_and(|value| !value.is_string())
++        || client
++            .get("websiteUrl")
++            .is_some_and(|value| !value.is_string())
++        || client.get("icons").is_some_and(|value| !value.is_array())
++    {
++        return Some(error_value(id, invalid_params()));
++    }
++    state.initialized = true;
++    state.ready = false;
++    Some(result_value(
++        id,
++        json!({
++            "protocolVersion": PROTOCOL_VERSION,
++            "capabilities": {"tools": {}},
++            "serverInfo": {"name": SERVER_NAME, "version": PRODUCT_VERSION}
++        }),
++    ))
++}
++
++fn call_tool(params: &Value, id: Value) -> Option<Value> {
++    let Some(object) = params.as_object() else {
++        return Some(error_value(id, invalid_params()));
++    };
++    if object.len() != 2
++        || object
++            .keys()
++            .any(|key| !matches!(key.as_str(), "name" | "arguments"))
++        || object.get("name").and_then(Value::as_str) != Some("get_diagnostics")
++        || !object.get("arguments").is_some_and(empty_object_value)
++    {
++        return Some(error_value(id, invalid_params()));
++    }
++    let payload =
++        serde_json::to_string(&diagnostics()).expect("serializing fixed JSON diagnostics");
++    Some(result_value(
++        id,
++        json!({"content": [{"type": "text", "text": payload}]}),
++    ))
++}
++
++fn tool_list() -> Value {
++    json!([{
++        "name": "get_diagnostics",
++        "description": "Read fixed product version and local stdio diagnostic scope. No machine or session inspection.",
++        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
++        "annotations": {"readOnlyHint": true, "openWorldHint": false}
++    }])
++}
++
++fn diagnostics() -> Value {
++    json!({
++        "product": "Dafeiyu",
++        "version": PRODUCT_VERSION,
++        "transport": "stdio",
++        "access": "diagnostics_only"
++    })
++}
++
++fn empty_object(value: Option<&Value>) -> bool {
++    value.is_some_and(empty_object_value)
++}
++
++fn optional_empty_object(value: Option<&Value>) -> bool {
++    value.is_none() || empty_object(value)
++}
++
++fn empty_object_value(value: &Value) -> bool {
++    value.as_object().is_some_and(Map::is_empty)
++}
++
++fn require_ready(state: &ServerState) -> bool {
++    state.initialized && state.ready
++}
++
++fn invalid_request() -> RpcError {
++    RpcError {
++        code: ERR_INVALID_REQUEST,
++        message: "Invalid request",
++    }
++}
++
++fn invalid_params() -> RpcError {
++    RpcError {
++        code: ERR_INVALID_PARAMS,
++        message: "Invalid params",
++    }
++}
++
++fn not_initialized() -> RpcError {
++    RpcError {
++        code: ERR_NOT_INITIALIZED,
++        message: "Server not initialized",
++    }
++}
++
++fn error_value(id: Value, error: RpcError) -> Value {
++    json!({"jsonrpc": "2.0", "id": id, "error": {"code": error.code, "message": error.message}})
++}
++
++fn result_value(id: Value, result: Value) -> Value {
++    json!({"jsonrpc": "2.0", "id": id, "result": result})
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ready_state() -> ServerState {
++        let mut state = ServerState::default();
++        initialize(
++            &json!({
++                "protocolVersion": PROTOCOL_VERSION,
++                "capabilities": {},
++                "clientInfo": {"name": "test", "version": "1"}
++            }),
++            &mut state,
++            json!(1),
++        );
++        state.ready = true;
++        state
++    }
++
++    #[test]
++    fn advertises_only_the_legacy_revision_and_one_closed_read_only_tool() {
++        let mut state = ServerState::default();
++        let response = initialize(
++            &json!({
++                "protocolVersion": PROTOCOL_VERSION,
++                "capabilities": {},
++                "clientInfo": {"name": "test", "version": "1"}
++            }),
++            &mut state,
++            json!(1),
++        )
++        .unwrap();
++        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
++        assert_eq!(response["result"]["serverInfo"]["version"], PRODUCT_VERSION);
++        assert_eq!(response["result"]["capabilities"], json!({"tools": {}}));
++        let tools = tool_list();
++        assert_eq!(tools.as_array().unwrap().len(), 1);
++        assert_eq!(tools[0]["name"], "get_diagnostics");
++        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
++        assert_eq!(tools[0]["annotations"]["openWorldHint"], false);
++        assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
++        assert!(tools[0]["inputSchema"]["properties"]
++            .as_object()
++            .unwrap()
++            .is_empty());
++    }
++
++    #[test]
++    fn diagnostics_have_only_the_four_fixed_values() {
++        let info = diagnostics();
++        assert_eq!(info.as_object().unwrap().len(), 4);
++        assert_eq!(
++            info,
++            json!({
++                "product": "Dafeiyu", "version": PRODUCT_VERSION,
++                "transport": "stdio", "access": "diagnostics_only"
++            })
++        );
++        for forbidden in [
++            "path",
++            "machine_id",
++            "hostname",
++            "peer",
++            "session",
++            "token",
++            "profile",
++            "clipboard",
++            "screenshot",
++        ] {
++            assert!(info.get(forbidden).is_none());
++        }
++    }
++
++    #[test]
++    fn unsupported_versions_and_expanded_initialization_are_rejected() {
++        let mut state = ServerState::default();
++        let unsupported = initialize(
++            &json!({
++                "protocolVersion": "2026-07-28", "capabilities": {},
++                "clientInfo": {"name": "test", "version": "1"}
++            }),
++            &mut state,
++            json!(2),
++        )
++        .unwrap();
++        assert_eq!(unsupported["error"]["code"], ERR_INVALID_PARAMS);
++        let expanded = initialize(
++            &json!({
++                "protocolVersion": PROTOCOL_VERSION, "capabilities": {"unknown": {}},
++                "clientInfo": {"name": "test", "version": "1"}
++            }),
++            &mut state,
++            json!(3),
++        )
++        .unwrap();
++        assert_eq!(expanded["error"]["code"], ERR_INVALID_PARAMS);
++        let extra = initialize(
++            &json!({
++                "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
++                "clientInfo": {"name": "test", "version": "1"}, "extra": "secret"
++            }),
++            &mut state,
++            json!(4),
++        )
++        .unwrap();
++        assert_eq!(extra["error"]["code"], ERR_INVALID_PARAMS);
++    }
++
++    #[test]
++    fn accepts_standard_legacy_client_metadata_without_echoing_it() {
++        let marker = "SYNTHETIC_CLIENT_TITLE_MARKER";
++        let mut state = ServerState::default();
++        let response = initialize(
++            &json!({
++                "protocolVersion": PROTOCOL_VERSION,
++                "capabilities": {"roots": {"listChanged": true}, "sampling": {}},
++                "clientInfo": {"name": "test", "title": marker, "version": "1"}
++            }),
++            &mut state,
++            json!(5),
++        )
++        .unwrap();
++        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
++        assert!(!response.to_string().contains(marker));
++        assert!(state.initialized);
++    }
++
++    #[test]
++    fn accepts_object_experimental_capability_without_echoing_contents() {
++        let marker = "SYNTHETIC_EXPERIMENTAL_MARKER";
++        let mut state = ServerState::default();
++        let response = initialize(
++            &json!({
++                "protocolVersion": PROTOCOL_VERSION,
++                "capabilities": {"experimental": {"private": marker}},
++                "clientInfo": {"name": "test", "version": "1"}
++            }),
++            &mut state,
++            json!(6),
++        )
++        .unwrap();
++        assert!(!response.to_string().contains(marker));
++
++        let wrong_type = initialize(
++            &json!({
++                "protocolVersion": PROTOCOL_VERSION,
++                "capabilities": {"experimental": "not-an-object"},
++                "clientInfo": {"name": "test", "version": "1"}
++            }),
++            &mut state,
++            json!(7),
++        )
++        .unwrap();
++        assert_eq!(wrong_type["error"]["code"], ERR_INVALID_PARAMS);
++        assert!(!wrong_type.to_string().contains("not-an-object"));
++    }
++
++    #[test]
++    fn calls_are_strict_and_never_echo_supplied_arguments() {
++        let id = json!(7);
++        let secret = "SYNTHETIC_SECRET_MARKER";
++        let rejected = call_tool(
++            &json!({"name":"get_diagnostics","arguments":{"path":secret}}),
++            id.clone(),
++        )
++        .unwrap();
++        assert_eq!(rejected["error"]["code"], ERR_INVALID_PARAMS);
++        assert!(!rejected.to_string().contains(secret));
++        let unknown =
++            call_tool(&json!({"name":"forward","arguments":{"token":secret}}), id).unwrap();
++        assert_eq!(unknown["error"]["code"], ERR_INVALID_PARAMS);
++        assert!(!unknown.to_string().contains(secret));
++        let valid = call_tool(&json!({"name":"get_diagnostics","arguments":{}}), json!(8)).unwrap();
++        let report: Value =
++            serde_json::from_str(valid["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
++        assert_eq!(report, diagnostics());
++    }
++
++    #[test]
++    fn requests_require_initialization_and_fail_closed_on_unknown_methods() {
++        let mut state = ServerState::default();
++        let before = handle_value(
++            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
++            &mut state,
++        )
++        .unwrap();
++        assert_eq!(before["error"]["code"], ERR_NOT_INITIALIZED);
++        let mut state = ready_state();
++        let unknown = handle_value(
++            json!({"jsonrpc":"2.0","id":2,"method":"shell/run","params":{}}),
++            &mut state,
++        )
++        .unwrap();
++        assert_eq!(unknown["error"]["code"], ERR_METHOD_NOT_FOUND);
++        let extra = handle_value(
++            json!({"jsonrpc":"2.0","id":3,"method":"ping","params":{},"extra":"secret"}),
++            &mut state,
++        )
++        .unwrap();
++        assert_eq!(extra["error"]["code"], ERR_INVALID_REQUEST);
++        assert!(!extra.to_string().contains("secret"));
++        let bad_id = handle_value(
++            json!({"jsonrpc":"2.0","id":{"secret":"leak"},"method":"ping","params":{}}),
++            &mut state,
++        )
++        .unwrap();
++        assert!(bad_id["id"].is_null());
++        assert!(!bad_id.to_string().contains("leak"));
++        assert!(handle_value(
++            json!({"jsonrpc":"2.0","method":"shell/run","params":{"token":"secret"}}),
++            &mut state
++        )
++        .is_none());
++    }
++
++    #[test]
++    fn framing_returns_parse_error_and_closes_on_oversized_line() {
++        let mut state = ServerState::default();
++        let parse = process_line(b"{broken\n", &mut state).unwrap();
++        assert_eq!(parse["error"]["code"], ERR_PARSE);
++        let mut input = std::io::Cursor::new(vec![b' '; MAX_LINE_BYTES + 1]);
++        let mut output = Vec::new();
++        serve(&mut input, &mut output).unwrap();
++        let response: Value = serde_json::from_slice(&output[..output.len() - 1]).unwrap();
++        assert_eq!(response["error"]["code"], ERR_INVALID_REQUEST);
++        assert!(MAX_LINE_BYTES >= 1024);
++    }
++}
+
+diff --git a/docs/LOCAL-MCP-DIAGNOSTICS.md b/docs/LOCAL-MCP-DIAGNOSTICS.md
+new file mode 100644
+--- /dev/null
++++ b/docs/LOCAL-MCP-DIAGNOSTICS.md
+@@ -0,0 +1,11 @@
++# Local diagnostics MCP candidate
++
++This private candidate adds one opt-in CLI entry point: `dfy mcp serve`. It uses only the process stdin/stdout newline-delimited JSON transport. It does not start at app launch, install a background service, open a listener, or access machine state.
++
++The candidate implements only the tested legacy MCP initialization revision `2025-11-25`. It accepts an object-valued `experimental` client capability as ignored metadata and discards it without inspecting its contents, storing, logging, or echoing it. It rejects a non-object value and the stateless `2026-07-28` lifecycle. This is a narrow tested slice, not a claim of full MCP conformance or cross-platform acceptance. See the [2025-11-25 lifecycle specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle).
++
++After the 2025-11-25 `initialize` request and `notifications/initialized`, the server advertises exactly one read-only, no-argument tool: `get_diagnostics`. It returns exactly these code-owned values: `product` (`Dafeiyu`), `version` (compile-time product version), `transport` (`stdio`), and `access` (`diagnostics_only`). Nonempty arguments and unknown methods/tools are rejected.
++
++The server never reads or returns paths, machine identifiers, peer or session data, screenshots, clipboard contents, input events, shell output, network state, storage, credentials, or access configuration.
++
++This is a desktop CLI candidate only. The separate `dfy-mcp-qa` helper remains a synthetic QA companion; it is not this product command. Android's app has no stdio entry point and is not part of this candidate.

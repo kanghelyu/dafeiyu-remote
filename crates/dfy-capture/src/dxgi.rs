@@ -18,7 +18,7 @@ use std::mem::size_of;
 use std::sync::Once;
 
 use anyhow::{anyhow, Context, Result};
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTPUT_DESC,
 };
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, HMONITOR};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::UI::HiDpi::{
@@ -172,6 +172,45 @@ fn effective_dpi(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> u32 {
     } else {
         0
     }
+}
+
+/// Adapter description Windows reports for the display device `device_name`
+/// (e.g. `\\.\DISPLAY539`), or an empty string when the query fails.
+///
+/// `EnumDisplayDevices` enumerates display *adapters* when its first argument is
+/// `NULL`: an IddCx virtual display is its own adapter, whose `DeviceString` is
+/// the driver-provided description (`Dafeiyu Virtual Display Adapter`), while a
+/// physical GPU reports its driver name (`Intel(R) Graphics`). That value
+/// survives agent restarts because it comes from the driver's device
+/// description, not from our process state.
+fn display_adapter_description(device_name: &str) -> String {
+    let mut index = 0u32;
+    while index < 64 {
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `device.cb` is set to the struct size as required and the
+        // enumeration stops when the API returns FALSE.
+        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) };
+        if !ok.as_bool() {
+            break;
+        }
+        if array_to_string(&device.DeviceName) == device_name {
+            return array_to_string(&device.DeviceString);
+        }
+        index += 1;
+    }
+    String::new()
+}
+
+/// Decodes a NUL-terminated, fixed-size UTF-16 buffer from a `DISPLAY_DEVICE*`.
+fn array_to_string<const N: usize>(units: &[u16; N]) -> String {
+    let len = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..len])
 }
 
 fn rect_from_win(r: &RECT) -> Rect {
@@ -352,6 +391,35 @@ impl DxgiCapturer {
         // happen on Windows), mark the first one primary.
         if !monitors.iter().any(|m| m.primary) {
             if let Some(first) = monitors.first_mut() {
+                first.primary = true;
+            }
+        }
+        Ok(monitors)
+    }
+
+    /// Lists the desktop-attached monitors together with the adapter description
+    /// Windows reports for each one (`EnumDisplayDevices` "DeviceString", for
+    /// example `Intel(R) Graphics` or `Dafeiyu Virtual Display Adapter`).
+    ///
+    /// This is how the agent tells its own IddCx outputs apart from physical
+    /// monitors, including outputs that were published by a previous agent
+    /// process and are still attached after a forced exit.
+    pub fn monitors_with_adapter_description() -> Result<Vec<(MonitorInfo, String)>> {
+        ensure_com_initialized()?;
+        let outputs = enumerate_outputs()?;
+        let mut monitors = Vec::with_capacity(outputs.len());
+        for (index, output) in outputs.iter().enumerate() {
+            let info = output.monitor_info(
+                index as u32,
+                is_primary(&output.desc),
+                // SAFETY: the output is alive for the duration of this loop.
+                effective_dpi(output.desc.Monitor),
+            );
+            let description = display_adapter_description(&info.name);
+            monitors.push((info, description));
+        }
+        if !monitors.iter().any(|(m, _)| m.primary) {
+            if let Some((first, _)) = monitors.first_mut() {
                 first.primary = true;
             }
         }

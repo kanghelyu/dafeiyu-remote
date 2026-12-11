@@ -1,0 +1,15 @@
+# Live picture-quality controls: next compatible increment
+
+The host form already supports two independent launch settings, 1–120 FPS and 100–100,000 kbps, defaults 60 FPS and 8,000 kbps. These settings are launch caps/targets, not measured throughput or presentation cadence. The existing desktop viewer CLI and Android UI already produce an explicit full QualityControl request when the authenticated host allows one; the new work is to expose a usable equivalent during a desktop viewer session.
+
+## Interaction
+- Keep three different values explicit: **requested max**, **configured** (host VideoConfig), **observed** (measured FPS/throughput with unknown before samples). Adaptive changes affect only the last two. Never overwrite the working request draft from a later stats sample.
+- Use separately editable FPS and bitrate, an advanced resolution pair, and explicit Apply and Reset. Disable Apply before the first compatible host configuration, when host denies control or the active session lacks the capability, on close/reconnect, or until the previous submit's short cooldown. No control request on slider drag, open, or reconnect.
+- The current wire contract is all four positive fields or all zero (reset). In the first UI, pre-populate editable fields from an initial resolved VideoConfig and have the user explicitly confirm the entire set. Do not use mixed zeros or claim partial update semantics. First configuration is a usable estimate, not necessarily the original launch ceiling. Existing controller permission/active lease gates stay unchanged.
+- VideoConfig also arrives from ordinary adaptation: show it as configured, not a definitive request acknowledgment. Offer a pending/no-correlated-ack hint instead of success when the app only knows it sent a request. A future optional ack or independent field protocol needs an explicit negotiated compatibility extension.
+
+## Wiring & verification
+1. Keep existing CLI parser and envelope validation: `crates/dfy-cli/src/real.rs`, `quality_control_envelope`.
+2. Store new drafts in the viewer UI layer. Add a keyboard-accessible and pointer-safe control path via `ViewerEvent`; no keyboard or pointer input forwarded while operating its local settings.
+3. Authorize again in the running client session, check the active lease/capability, send through the existing stream, and keep existing server validation/rate limit/clamp (`dfy-session/src/{agent,adaptation}.rs`). A viewer must not be able to raise server thresholds.
+4. Synthetic tests: defaults, independent editing without overwriting the other fields, extreme combined values, mixed-zero rejection, unsupported/view-only session, fresh reconnect, draft vs adaptive measured update, close, backpressure and reset. Then approved two-peer fixture: Windows/macOS host and desktop/mobile viewer, enter two utility combinations (30 FPS / 15 Mbps and 90 FPS / 6 Mbps), trace configured vs measured, include loss and no hint until acknowledged. No live networks or OS changes are required for the unit-test path.

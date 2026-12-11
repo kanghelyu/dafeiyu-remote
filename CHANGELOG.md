@@ -3,6 +3,47 @@
 本项目为「大肥鱼远程」（Dafeiyu Remote），遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 协议版本见 `spec/DFYP-v1.md`。
 
+## [Unreleased]
+
+面向 2026-12 开源发布的累积变更（自 v0.2.2+ci3 起）。
+
+### 新增
+- Windows 真正的「扩展屏」：新增 IddCx 虚拟显示驱动（crates/dfy-vdisplay/driver），
+  `dfy agent --virtual-displays N` 会发布独立的第二屏（物理屏不受影响、不会被镜像），
+  并可被任意查看端串流；`dfy vdisplay list|update|destroy` 管理生命周期。
+- 编码协商：查看端检测码流（Annex-B H.264 / JPEG），与 `--codec` 首选不一致时自动切换解码器；
+  解出 0 帧时给出明确提示（此前 Linux 被控端 MJPEG + Windows 查看端会静默无画面）。
+- `dfy permissions` / `--json` / `--request`：macOS 屏幕录制与辅助功能授权检测与自助修复；
+  管理器新增「系统权限」卡片。
+- Android 查看端剪贴板同步（可选开启、仅纯文本、双向、1 MiB 上限）。
+- 管理器 `--host-only` 无界面后台被控端模式；登录自启动按 UU 远程的结构改造。
+- 发布流水线加入 Linux DEB 与 macOS PKG 的载荷校验。
+
+### 修复
+- Windows 虚拟屏的输入注入限定在该虚拟屏范围内（此前点击会落到物理屏）。
+- 异常退出后遗留的虚拟屏会被复用而不是叠加第二块。
+- 管理器 command_output 回归（被控端状态显示为空）。
+- 内嵌中文字体子集（Linux 不再显示方块字）。
+- Linux 查看端 GUI 事件循环线程约束、macOS 钥匙串写入属性字典、若干 UI 乱码字面量。
+- Windows Bye 送达（收到对端 Bye 后再关闭连接）。
+
+## [v0.3.0] - 2026-12-11
+
+首个「可安装、可开箱使用」的正式版本：四端实机验收，Windows 提供真正的扩展屏。
+能力与修复清单见上方 Unreleased 段落，本版将其全部纳入发布。
+
+### 验证
+- Windows：全工作区 cargo test 693 通过 / 0 失败；签名安装包静默安装 + 签名校验 + MCP 烟测 +
+  真扩展屏 / 输入限定 / 编码协商实测。
+- macOS（Apple 芯片）：图形界面/终端启动的被控端 视频 + 键鼠注入 + 剪贴板双向实测（5120×2880 与 1080p）。
+- Linux（X11 / QEMU 实验室）：被控端串流 + 键鼠 + 剪贴板跨机实测；查看端传输实测（MJPEG 正常）。
+- Android：单元测试 50 通过 / 0 失败；模拟器查看端对接 Windows 与 macOS 被控端（视频 + 剪贴板）。
+
+### 已知限制
+- Windows 驱动为测试签名，正式分发需 EV/WHQL 签名证书。
+- macOS 包为自签名且未公证；后台登录项要拿到「辅助功能」需 Apple Developer ID。
+- 公网中继尚未托管；P2P 打洞视频端到端未在真实桌面复核；Linux 仅支持 X11。
+
 ## [v0.1.0] - 2026-11-25
 
 首个可用里程碑：Windows 端到端远控（采集/编码/串流/输入/剪贴板/文件），
@@ -56,5 +97,9 @@
 - Linux 采集仅交叉编译通过，未在 Linux 桌面实机验证；macOS 采集/编码后端待实现。
 - 虚拟屏驱动未编译/未签名；文件续传未跨重连；音频通道未实现。
 
-[Unreleased]: https://github.com/kanghelyu/dafeiyu-remote/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kanghelyu/dafeiyu-remote/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/kanghelyu/dafeiyu-remote/releases/tag/v0.3.0
 [v0.1.0]: https://github.com/kanghelyu/dafeiyu-remote/releases/tag/v0.1.0
+
+[Unreleased]: https://github.com/kanghelyu/dafeiyu-remote/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/kanghelyu/dafeiyu-remote/releases/tag/v0.3.0

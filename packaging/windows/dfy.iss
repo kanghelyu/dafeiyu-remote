@@ -43,6 +43,10 @@ Source: "{#SourceDir}\dfy-manager.exe"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 Source: "{#SourceDir}\dfy.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs
+#ifdef HasDriver
+Source: "{#SourceDir}\driver\*"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "{#SourceDir}\tools\devcon.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+#endif
 
 [Icons]
 #ifdef HasManager
@@ -55,7 +59,14 @@ Name: "{autodesktop}\Dafeiyu Remote"; Filename: "{app}\dfy.exe"; WorkingDir: "{a
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
+#ifdef HasDriver
+Name: "vdisplaydriver"; Description: "Install the virtual display driver (extended screen; needs test signing + reboot)"; GroupDescription: "Optional components:";
+#endif
 
+#ifdef HasDriver
+[Run]
+Filename: "{app}\driver\install-vdisplay.cmd"; Description: "Install the virtual display driver now"; Flags: postinstall nowait runascurrentuser; Tasks: vdisplaydriver; Check: not IsAdminInstallMode
+#endif
 #ifdef HasManager
 [Run]
 Filename: "{app}\dfy-manager.exe"; Description: "Launch Dafeiyu Remote"; Flags: nowait postinstall skipifsilent

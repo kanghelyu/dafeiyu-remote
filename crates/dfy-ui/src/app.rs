@@ -24,10 +24,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
-use crate::frame::{self, Frame};
+use crate::frame::{self, Frame, Rect};
 use crate::keymap;
 use crate::mailbox::{FrameMailbox, UiCommand};
+use crate::picture_editor::{
+    hint_text, Arrow, EditorEvent, EditorKey, EditorLayout, EditorOutcome, EditorSnapshot,
+    Field as PictureField, PictureEditor, Point, PointerButton, PointerEvent, Rect as EditorRect,
+};
 use crate::scroll::{self, WheelAccumulator};
+use crate::session_picture_controls::{
+    Config as PictureConfig, Intent as PictureIntent, QualityPreset,
+};
 use crate::stats::{ConnectionStats, RenderStats};
 use crate::toolbar;
 use crate::toolbar::{InputGate, ToolbarAction, ToolbarLayout, ToolbarState, MIN_CLIENT_SIZE};
@@ -72,15 +79,22 @@ pub(crate) enum SinkOutcome {
 
 /// 绘制浮层所需的只读快照；在借用可变 surface 前收集，避免借用整个 `ViewerApp`。
 struct OverlaySnapshot<'a> {
+    editor: EditorSnapshot,
+    sending: bool,
+    send_failed: bool,
     toolbar: ToolbarState,
     hovered_action: Option<ToolbarAction>,
     local_press: Option<(ToolbarAction, MouseButton)>,
     toolbar_focus_index: usize,
     fullscreen: bool,
     paused: bool,
+    input_toggle_allowed: bool,
     frame_size: Option<(u32, u32)>,
     stats: &'a RenderStats,
     scale_factor: f64,
+    picture_visible: bool,
+    picture_focused: bool,
+    picture_close_pressed: bool,
 }
 
 /// winit 应用状态机。
@@ -109,6 +123,13 @@ pub(crate) struct ViewerApp<'a> {
     toolbar: ToolbarState,
     input_gate: InputGate,
     stats_visible: bool,
+    picture_visible: bool,
+    picture_focused: bool,
+    picture_close_pressed: bool,
+    picture_editor: PictureEditor,
+    picture_modifiers: u8,
+    picture_sending: bool,
+    picture_send_failed: bool,
     scale_factor: f64,
     pointer_position: Option<(f64, f64)>,
     hovered_action: Option<ToolbarAction>,
@@ -127,6 +148,8 @@ impl<'a> ViewerApp<'a> {
         mailbox: Arc<FrameMailbox>,
     ) -> Self {
         let fullscreen = config.fullscreen;
+        let input_toggle_allowed = config.input_toggle_allowed;
+        let input_paused_on_start = config.input_paused_on_start || !input_toggle_allowed;
         Self {
             surface: None,
             context: None,
@@ -148,8 +171,15 @@ impl<'a> ViewerApp<'a> {
             init_error: None,
             stats: RenderStats::default(),
             toolbar: ToolbarState::new(fullscreen),
-            input_gate: InputGate::default(),
+            input_gate: InputGate::with_paused(input_paused_on_start),
             stats_visible: false,
+            picture_visible: false,
+            picture_focused: false,
+            picture_close_pressed: false,
+            picture_editor: PictureEditor::new(),
+            picture_modifiers: 0,
+            picture_sending: false,
+            picture_send_failed: false,
             scale_factor: 1.0,
             pointer_position: None,
             hovered_action: None,
@@ -192,6 +222,7 @@ impl<'a> ViewerApp<'a> {
     }
 
     fn send_closed(&mut self) {
+        self.picture_editor.stop_session(Self::PICTURE_EPOCH);
         if self.closed_sent {
             return;
         }
@@ -215,6 +246,13 @@ impl<'a> ViewerApp<'a> {
             let size = window.inner_size();
             (size.width, size.height)
         });
+        // Unit fixtures exercise the same hit-testing with a synthetic client area.
+        #[cfg(test)]
+        let (width, height) = if self.window.is_none() {
+            self.surface_size
+        } else {
+            (width, height)
+        };
         ToolbarLayout::new(
             width,
             height,
@@ -226,6 +264,13 @@ impl<'a> ViewerApp<'a> {
     }
 
     fn refresh_overlay(&mut self, now: Instant) {
+        if self.picture_visible {
+            self.input_gate.set_overlay(true);
+            self.hovered_action = None;
+            self.toolbar.set_hovered(false, now);
+            self.update_cursor_icon(CursorIcon::Default);
+            return;
+        }
         let layout = self.current_layout();
         let Some((x, y)) = self.pointer_position else {
             let changed = self.input_gate.set_overlay(false);
@@ -359,7 +404,7 @@ impl<'a> ViewerApp<'a> {
     }
 
     fn remote_input_allowed(&self) -> bool {
-        self.input_gate.allows_remote_input()
+        !self.picture_visible && self.input_gate.allows_remote_input()
     }
 
     fn size_window_to_frame(&mut self, frame_w: u32, frame_h: u32) {
@@ -425,15 +470,22 @@ impl<'a> ViewerApp<'a> {
             return;
         };
         let overlay = OverlaySnapshot {
+            editor: self.picture_editor.snapshot(Self::editor_now_ms()),
+            sending: self.picture_sending,
+            send_failed: self.picture_send_failed,
             toolbar: self.toolbar,
             hovered_action: self.hovered_action,
             local_press: self.local_press,
             toolbar_focus_index: self.toolbar_focus_index,
             fullscreen: self.fullscreen,
             paused: self.input_gate.paused(),
+            input_toggle_allowed: self.config.input_toggle_allowed,
             frame_size: self.frame_size,
             stats: &self.stats,
             scale_factor: self.scale_factor,
+            picture_visible: self.picture_visible,
+            picture_focused: self.picture_focused,
+            picture_close_pressed: self.picture_close_pressed,
         };
         if let Some(surface) = self.surface.as_mut() {
             let Some(target) = surface_target(dst_w, dst_h) else {
@@ -524,18 +576,19 @@ impl<'a> ViewerApp<'a> {
                     .local_press
                     .is_some_and(|(pressed_action, _)| pressed_action == action);
                 let focused = overlay.toolbar.focused() && overlay.toolbar_focus_index == index;
-                if pressed || hovered || focused {
-                    if pressed {
-                        fill_rect(buffer, width, height, rect, PRESSED);
-                    } else if hovered {
-                        fill_rect(buffer, width, height, rect, HOVER);
-                    }
-                    if focused {
-                        stroke_rect(buffer, width, height, rect, ACCENT);
-                    }
-                    if action == ToolbarAction::Disconnect && !hovered && !pressed {
-                        fill_rect(buffer, width, height, rect, DANGER_PANEL);
-                    }
+                let disconnect = action == ToolbarAction::Disconnect;
+                let input_unavailable =
+                    action == ToolbarAction::ToggleInput && !overlay.input_toggle_allowed;
+                let fill = match (disconnect, pressed, hovered) {
+                    (true, true, _) => Some(DANGER_PRESSED),
+                    (true, false, true) => Some(DANGER_HOVER),
+                    (true, false, false) => Some(DANGER_PANEL),
+                    (false, true, _) => Some(PRESSED),
+                    (false, false, true) => Some(HOVER),
+                    (false, false, false) => None,
+                };
+                if let Some(fill) = fill {
+                    fill_rect(buffer, width, height, rect, fill);
                 }
                 if focused {
                     stroke_rect(buffer, width, height, rect, ACCENT);
@@ -545,9 +598,20 @@ impl<'a> ViewerApp<'a> {
                     width,
                     height,
                     rect,
-                    layout.label(action, overlay.fullscreen, overlay.paused),
+                    layout.label(
+                        action,
+                        overlay.fullscreen,
+                        overlay.paused,
+                        overlay.input_toggle_allowed,
+                    ),
                     layout.font_scale(),
-                    TEXT,
+                    if disconnect {
+                        DANGER_TEXT
+                    } else if input_unavailable {
+                        MUTED
+                    } else {
+                        TEXT
+                    },
                 );
             }
             if let Some(rect) = layout.status() {
@@ -556,13 +620,21 @@ impl<'a> ViewerApp<'a> {
                     width,
                     height,
                     rect,
-                    if overlay.paused {
+                    if !overlay.input_toggle_allowed {
+                        "仅查看"
+                    } else if overlay.paused {
                         "控制已暂停"
                     } else {
                         "正在控制"
                     },
                     layout.font_scale(),
-                    if overlay.paused { WARNING } else { SUCCESS },
+                    if !overlay.input_toggle_allowed {
+                        MUTED
+                    } else if overlay.paused {
+                        WARNING
+                    } else {
+                        SUCCESS
+                    },
                 );
             }
             if let (Some(rect), Some((frame_w, frame_h))) = (layout.summary(), overlay.frame_size) {
@@ -660,6 +732,179 @@ impl<'a> ViewerApp<'a> {
                 MUTED,
             );
         }
+        if overlay.picture_visible {
+            if let Some(rect) = layout.picture_dialog() {
+                crate::overlay_text::panel(buffer, width, height, rect, PANEL, BORDER, 10);
+                if overlay.picture_focused {
+                    stroke_rect(buffer, width, height, rect, ACCENT);
+                }
+                let line_h = (rect.height / 10).max(1).min(rect.height);
+                let row = |index: u32| Rect {
+                    x: rect.x,
+                    y: rect.y.saturating_add(line_h.saturating_mul(index)),
+                    width: rect.width,
+                    height: line_h.min(rect.height.saturating_sub(line_h.saturating_mul(index))),
+                };
+                let status = overlay.editor.status;
+                let resolution = |c: PictureConfig| {
+                    format!("{}x{} / {} FPS / {} kbps", c.width, c.height, c.fps, c.kbps)
+                };
+                let configured = status
+                    .configured
+                    .map_or_else(|| "--".to_owned(), resolution);
+                let hint = if overlay.sending {
+                    "正在发送"
+                } else if overlay.send_failed {
+                    "未发送；请重试"
+                } else {
+                    hint_text(status.hint)
+                };
+                let lines = [
+                    (0, "画质设置（FPS/kbps）".to_owned()),
+                    (1, format!("主机配置：{configured}")),
+                    (2, Self::picture_draft_summary(&overlay.editor)),
+                    (
+                        7,
+                        if !status.control_allowed {
+                            "仅查看、主机未授权或不支持画质控制".to_owned()
+                        } else if overlay.sending {
+                            "正在发送".to_owned()
+                        } else if overlay.send_failed {
+                            "发送失败；请重试".to_owned()
+                        } else if status.pending_no_ack {
+                            "已发送；尚无关联确认".to_owned()
+                        } else {
+                            format!("草稿：{hint}")
+                        },
+                    ),
+                    (
+                        8,
+                        "Tab/方向键/Enter/Esc；重置恢复主机默认，保留草稿".to_owned(),
+                    ),
+                ];
+                let draw = |buf: &mut [u32], row: Rect, s: &str, color| {
+                    let label = crate::overlay_text::truncate(
+                        s,
+                        layout.stats_font_scale(),
+                        f64::from(row.width),
+                    );
+                    draw_text_centered(
+                        buf,
+                        width,
+                        height,
+                        row,
+                        &label,
+                        layout.stats_font_scale(),
+                        color,
+                    );
+                };
+                for (index, line) in lines {
+                    draw(
+                        buffer,
+                        row(index),
+                        &line,
+                        if index == 7 && !status.control_allowed {
+                            WARNING
+                        } else {
+                            TEXT
+                        },
+                    );
+                }
+                let show = |v: Option<u32>| v.map_or_else(|| "--".to_owned(), |n| n.to_string());
+                let d = status.requested;
+                for (field, r) in Self::picture_controls(rect) {
+                    if r.width == 0 || r.height == 0 {
+                        continue;
+                    }
+                    let (label, enabled) = match field {
+                        PictureField::Smooth
+                        | PictureField::Standard
+                        | PictureField::Sharp
+                        | PictureField::Custom => (
+                            Self::picture_preset_label(field)
+                                .expect("preset fields have labels")
+                                .to_owned(),
+                            status.control_allowed && d.is_some() && !overlay.sending,
+                        ),
+                        PictureField::Fps => (
+                            format!("FPS {}", show(d.map(|v| v.fps))),
+                            status.control_allowed && d.is_some(),
+                        ),
+                        PictureField::BitrateKbps => (
+                            format!("码率 {} kbps", show(d.map(|v| v.kbps))),
+                            status.control_allowed && d.is_some(),
+                        ),
+                        PictureField::Width => (
+                            format!("宽 {}", show(d.map(|v| v.width))),
+                            status.control_allowed && d.is_some(),
+                        ),
+                        PictureField::Height => (
+                            format!("高 {}", show(d.map(|v| v.height))),
+                            status.control_allowed && d.is_some(),
+                        ),
+                        PictureField::Apply => {
+                            ("应用".to_owned(), status.can_apply && !overlay.sending)
+                        }
+                        PictureField::Reset => (
+                            "恢复主机默认".to_owned(),
+                            status.can_reset && !overlay.sending,
+                        ),
+                    };
+                    let focused = overlay.editor.focus == field;
+                    let selected = match field {
+                        PictureField::Smooth => status.preset == QualityPreset::Smooth,
+                        PictureField::Standard => status.preset == QualityPreset::Standard,
+                        PictureField::Sharp => status.preset == QualityPreset::Sharp,
+                        PictureField::Custom => status.preset == QualityPreset::Custom,
+                        _ => false,
+                    };
+                    fill_rect(
+                        buffer,
+                        width,
+                        height,
+                        r,
+                        if selected {
+                            PRESSED
+                        } else if enabled {
+                            HOVER
+                        } else {
+                            PANEL
+                        },
+                    );
+                    stroke_rect(
+                        buffer,
+                        width,
+                        height,
+                        r,
+                        if focused || selected { ACCENT } else { BORDER },
+                    );
+                    draw(buffer, r, &label, if enabled { TEXT } else { MUTED });
+                }
+                if let Some(close) = layout.picture_close() {
+                    fill_rect(
+                        buffer,
+                        width,
+                        height,
+                        close,
+                        if overlay.picture_close_pressed {
+                            PRESSED
+                        } else {
+                            HOVER
+                        },
+                    );
+                    stroke_rect(buffer, width, height, close, BORDER);
+                    draw_text_centered(
+                        buffer,
+                        width,
+                        height,
+                        close,
+                        "关闭",
+                        layout.font_scale(),
+                        TEXT,
+                    );
+                }
+            }
+        }
     }
 
     fn paint_stats(
@@ -754,6 +999,277 @@ impl<'a> ViewerApp<'a> {
         }
     }
 
+    fn editor_now_ms() -> u64 {
+        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        ORIGIN
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+
+    fn editor_modifier_down(modifiers: u8, left: KeyCode, right: KeyCode) -> bool {
+        [left, right]
+            .into_iter()
+            .filter_map(keymap::modifier_bit)
+            .any(|bit| modifiers & (1u8 << bit) != 0)
+    }
+
+    fn editor_large_step(modifiers: u8) -> bool {
+        Self::editor_modifier_down(modifiers, KeyCode::ShiftLeft, KeyCode::ShiftRight)
+            || Self::editor_modifier_down(modifiers, KeyCode::ControlLeft, KeyCode::ControlRight)
+    }
+
+    fn editor_key(code: KeyCode, modifiers: u8, repeat: bool) -> Option<EditorKey> {
+        let large_step = Self::editor_large_step(modifiers);
+        let arrow = |direction| {
+            Some(EditorKey::Arrow {
+                direction,
+                large_step,
+            })
+        };
+        match code {
+            KeyCode::Tab if !repeat => Some(EditorKey::Tab {
+                shift: Self::editor_modifier_down(
+                    modifiers,
+                    KeyCode::ShiftLeft,
+                    KeyCode::ShiftRight,
+                ),
+            }),
+            KeyCode::ArrowUp => arrow(Arrow::Up),
+            KeyCode::ArrowDown => arrow(Arrow::Down),
+            KeyCode::ArrowLeft => arrow(Arrow::Left),
+            KeyCode::ArrowRight => arrow(Arrow::Right),
+            KeyCode::Home if !repeat => Some(EditorKey::Home),
+            KeyCode::End if !repeat => Some(EditorKey::End),
+            KeyCode::Backspace => Some(EditorKey::Backspace),
+            KeyCode::Digit0 => Some(EditorKey::Digit(0)),
+            KeyCode::Digit1 => Some(EditorKey::Digit(1)),
+            KeyCode::Digit2 => Some(EditorKey::Digit(2)),
+            KeyCode::Digit3 => Some(EditorKey::Digit(3)),
+            KeyCode::Digit4 => Some(EditorKey::Digit(4)),
+            KeyCode::Digit5 => Some(EditorKey::Digit(5)),
+            KeyCode::Digit6 => Some(EditorKey::Digit(6)),
+            KeyCode::Digit7 => Some(EditorKey::Digit(7)),
+            KeyCode::Digit8 => Some(EditorKey::Digit(8)),
+            KeyCode::Digit9 => Some(EditorKey::Digit(9)),
+            KeyCode::Numpad0 => Some(EditorKey::Digit(0)),
+            KeyCode::Numpad1 => Some(EditorKey::Digit(1)),
+            KeyCode::Numpad2 => Some(EditorKey::Digit(2)),
+            KeyCode::Numpad3 => Some(EditorKey::Digit(3)),
+            KeyCode::Numpad4 => Some(EditorKey::Digit(4)),
+            KeyCode::Numpad5 => Some(EditorKey::Digit(5)),
+            KeyCode::Numpad6 => Some(EditorKey::Digit(6)),
+            KeyCode::Numpad7 => Some(EditorKey::Digit(7)),
+            KeyCode::Numpad8 => Some(EditorKey::Digit(8)),
+            KeyCode::Numpad9 => Some(EditorKey::Digit(9)),
+            KeyCode::Enter if !repeat => Some(EditorKey::Enter),
+            KeyCode::Escape if !repeat => Some(EditorKey::Escape),
+            _ => None,
+        }
+    }
+
+    const PICTURE_EPOCH: u64 = 1; // A fresh ViewerApp/mailbox owns each authenticated viewer.
+
+    fn consume_picture_quality(&mut self) {
+        let Some(status) = self.mailbox.latest_quality() else {
+            return;
+        };
+        let epoch = Self::PICTURE_EPOCH;
+        if !self.picture_editor.set_allowed(epoch, status.can_request) {
+            self.picture_editor.start_session(epoch, status.can_request);
+        }
+        if let Some(c) = status.configured {
+            self.picture_editor.host_config(
+                epoch,
+                PictureConfig {
+                    width: c.width,
+                    height: c.height,
+                    fps: c.fps,
+                    kbps: c.bitrate_kbps,
+                },
+                true,
+            );
+        }
+    }
+
+    fn picture_controls(rect: Rect) -> [(PictureField, Rect); 10] {
+        let row = rect.height / 10;
+        let half = rect.width / 2;
+        let quarter = rect.width / 4;
+        [
+            PictureField::Smooth,
+            PictureField::Standard,
+            PictureField::Sharp,
+            PictureField::Custom,
+            PictureField::Fps,
+            PictureField::BitrateKbps,
+            PictureField::Width,
+            PictureField::Height,
+            PictureField::Apply,
+            PictureField::Reset,
+        ]
+        .map(|field| {
+            let i = match field {
+                PictureField::Smooth => 0,
+                PictureField::Standard => 1,
+                PictureField::Sharp => 2,
+                PictureField::Custom => 3,
+                PictureField::Fps => 4,
+                PictureField::BitrateKbps => 5,
+                PictureField::Width => 6,
+                PictureField::Height => 7,
+                PictureField::Apply => 8,
+                PictureField::Reset => 9,
+            };
+            if i < 4 {
+                (
+                    field,
+                    Rect {
+                        x: rect.x + i * quarter + 2,
+                        y: rect.y + 3 * row + 2,
+                        width: quarter.saturating_sub(4),
+                        height: row.saturating_sub(4),
+                    },
+                )
+            } else {
+                let j = i - 4;
+                (
+                    field,
+                    Rect {
+                        x: rect.x + (j % 2) * half + 3,
+                        y: rect.y + (4 + j / 2) * row + 2,
+                        width: half.saturating_sub(6),
+                        height: row.saturating_sub(4),
+                    },
+                )
+            }
+        })
+    }
+
+    fn picture_preset_label(field: PictureField) -> Option<&'static str> {
+        match field {
+            PictureField::Smooth => Some("省流"),
+            PictureField::Standard => Some("标准"),
+            PictureField::Sharp => Some("清晰"),
+            PictureField::Custom => Some("自定义"),
+            _ => None,
+        }
+    }
+
+    fn picture_draft_summary(editor: &EditorSnapshot) -> String {
+        match editor.status.requested {
+            Some(draft) => format!(
+                "草稿：{} · {} FPS / {} kbps",
+                match editor.status.preset {
+                    QualityPreset::Smooth => "省流",
+                    QualityPreset::Standard => "标准",
+                    QualityPreset::Sharp => "清晰",
+                    QualityPreset::Custom => "自定义",
+                },
+                draft.fps,
+                draft.kbps,
+            ),
+            None => "草稿：等待主机配置".to_owned(),
+        }
+    }
+
+    fn picture_editor_layout(&self) -> EditorLayout {
+        let mut layout = EditorLayout::default();
+        if let Some(dialog) = self.current_layout().picture_dialog() {
+            for (field, r) in Self::picture_controls(dialog) {
+                let r = EditorRect {
+                    x: r.x as i32,
+                    y: r.y as i32,
+                    w: r.width,
+                    h: r.height,
+                };
+                match field {
+                    PictureField::Smooth => layout.smooth = r,
+                    PictureField::Standard => layout.standard = r,
+                    PictureField::Sharp => layout.sharp = r,
+                    PictureField::Custom => layout.custom = r,
+                    PictureField::Fps => layout.fps = r,
+                    PictureField::BitrateKbps => layout.bitrate = r,
+                    PictureField::Width => layout.width = r,
+                    PictureField::Height => layout.height = r,
+                    PictureField::Apply => layout.apply = r,
+                    PictureField::Reset => layout.reset = r,
+                }
+            }
+        }
+        layout
+    }
+
+    fn event_picture_pointer(&mut self, event: PointerEvent, now: Instant) {
+        let layout = self.picture_editor_layout();
+        let event = if self.picture_sending {
+            PointerEvent::Cancel
+        } else {
+            event
+        };
+        let outcome =
+            self.picture_editor
+                .handle(Self::editor_now_ms(), layout, EditorEvent::Pointer(event));
+        self.finish_picture_outcome(outcome, now);
+    }
+
+    fn cancel_picture_pointer(&mut self, now: Instant) {
+        if self.picture_visible {
+            self.picture_close_pressed = false;
+            self.event_picture_pointer(PointerEvent::Cancel, now);
+        }
+    }
+
+    fn handle_picture_key(&mut self, code: KeyCode, down: bool, repeat: bool) {
+        if let Some(bit) = keymap::modifier_bit(code) {
+            if down {
+                self.picture_modifiers |= 1u8 << bit;
+            } else {
+                self.picture_modifiers &= !(1u8 << bit);
+            }
+        }
+        if !down {
+            self.suppressed_keys.remove(&code);
+            return;
+        }
+        self.suppressed_keys.insert(code);
+        let Some(key) = Self::editor_key(code, self.picture_modifiers, repeat) else {
+            return;
+        };
+        if self.picture_sending && key == EditorKey::Enter {
+            return;
+        }
+        let now = Instant::now();
+        let outcome = self.picture_editor.handle(
+            Self::editor_now_ms(),
+            EditorLayout::default(),
+            EditorEvent::Key(key),
+        );
+        self.finish_picture_outcome(outcome, now);
+    }
+
+    fn finish_picture_outcome(&mut self, outcome: EditorOutcome, now: Instant) {
+        match outcome {
+            EditorOutcome::Close => self.close_picture(now),
+            EditorOutcome::Consumed => self.request_redraw(),
+            EditorOutcome::Intent(intent) => {
+                let e = match intent {
+                    PictureIntent::Apply(c) => {
+                        crate::QualityControlRequest::apply(c.fps, c.kbps, c.width, c.height)
+                            .map(ViewerEvent::QualityControlApply)
+                    }
+                    PictureIntent::Reset => Some(ViewerEvent::QualityControlReset),
+                };
+                if let Some(e) = e {
+                    self.picture_sending = true;
+                    self.picture_send_failed = false;
+                    self.emit(e);
+                }
+                self.request_redraw();
+            }
+        }
+    }
+
     fn on_keyboard(&mut self, event: &KeyEvent) {
         let KeyEvent {
             physical_key: PhysicalKey::Code(code),
@@ -769,6 +1285,10 @@ impl<'a> ViewerApp<'a> {
 
     fn on_key(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
         let down = state == ElementState::Pressed;
+        if self.picture_visible {
+            self.handle_picture_key(code, down, repeat);
+            return;
+        }
         if let Some(bit) = keymap::modifier_bit(code) {
             if down {
                 self.modifiers |= 1u8 << bit;
@@ -825,10 +1345,13 @@ impl<'a> ViewerApp<'a> {
             if !repeat {
                 match code {
                     KeyCode::ArrowRight | KeyCode::Tab => {
-                        self.toolbar_focus_index = (self.toolbar_focus_index + 1) % 4;
+                        self.toolbar_focus_index =
+                            (self.toolbar_focus_index + 1) % ToolbarAction::ALL.len();
                     }
                     KeyCode::ArrowLeft => {
-                        self.toolbar_focus_index = (self.toolbar_focus_index + 3) % 4;
+                        self.toolbar_focus_index =
+                            (self.toolbar_focus_index + ToolbarAction::ALL.len() - 1)
+                                % ToolbarAction::ALL.len();
                     }
                     KeyCode::Enter | KeyCode::Space => {
                         self.activate_toolbar(ToolbarAction::ALL[self.toolbar_focus_index], now);
@@ -867,20 +1390,37 @@ impl<'a> ViewerApp<'a> {
         modifiers_have_control_toggle(self.modifiers)
     }
 
-    fn toggle_input(&mut self, now: Instant) {
-        if !self.input_gate.paused() {
+    fn set_input_paused(&mut self, paused: bool, now: Instant) {
+        if paused && !self.input_gate.paused() {
             self.release_all_remote_input();
         }
-        self.input_gate.toggle_paused();
-        self.toolbar.reveal(now);
-        self.emit(ViewerEvent::ToggleControl);
-        self.refresh_overlay(now);
+        if self.input_gate.set_paused(paused) {
+            self.toolbar.reveal(now);
+            self.refresh_overlay(now);
+            self.request_redraw();
+        }
+    }
+
+    fn set_input_toggle_allowed(&mut self, allowed: bool, now: Instant) {
+        self.config.input_toggle_allowed = allowed;
+        if !allowed {
+            self.set_input_paused(true, now);
+        }
         self.request_redraw();
+    }
+
+    fn toggle_input(&mut self, now: Instant) {
+        if !self.config.input_toggle_allowed {
+            return;
+        }
+        self.set_input_paused(!self.input_gate.paused(), now);
+        self.emit(ViewerEvent::ToggleControl);
     }
 
     fn activate_toolbar(&mut self, action: ToolbarAction, now: Instant) {
         match action {
             ToolbarAction::Fullscreen => self.toggle_fullscreen(),
+            ToolbarAction::Picture => self.open_picture(now),
             ToolbarAction::ToggleInput => self.toggle_input(now),
             ToolbarAction::Stats => {
                 self.stats_visible = !self.stats_visible;
@@ -890,6 +1430,46 @@ impl<'a> ViewerApp<'a> {
             }
             ToolbarAction::Disconnect => self.send_closed(),
         }
+    }
+
+    fn open_picture(&mut self, now: Instant) {
+        if self.picture_visible {
+            return;
+        }
+        self.release_all_remote_input();
+        if self.exit_requested {
+            return;
+        }
+        self.modifiers = 0;
+        self.local_press = None;
+        self.toolbar.set_pressed(None, now);
+        self.toolbar.set_focused(false, now);
+        self.toolbar_focus_index = 0;
+        self.picture_close_pressed = false;
+        self.input_gate.set_overlay(true);
+        self.picture_focused = true;
+        self.picture_visible = true;
+        self.toolbar.reveal(now);
+        self.hovered_action = None;
+        self.release_cursor_capture();
+        self.update_cursor_icon(CursorIcon::Default);
+        self.request_redraw();
+    }
+
+    fn close_picture(&mut self, now: Instant) {
+        self.cancel_picture_pointer(now);
+        self.picture_modifiers = 0;
+        if !self.picture_visible {
+            return;
+        }
+        self.picture_visible = false;
+        self.picture_focused = false;
+        self.picture_close_pressed = false;
+        self.local_press = None;
+        self.hovered_action = None;
+        self.input_gate.set_overlay(false);
+        self.refresh_overlay(now);
+        self.request_redraw();
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -918,6 +1498,22 @@ impl<'a> ViewerApp<'a> {
         self.refresh_overlay(now);
         if revealed {
             self.request_redraw();
+        }
+        if self.picture_visible {
+            let layout = self.current_layout();
+            if self.picture_close_pressed && !layout.picture_close_at(x, y) {
+                self.picture_close_pressed = false;
+            }
+            self.event_picture_pointer(
+                PointerEvent::Move {
+                    point: Point {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    },
+                },
+                now,
+            );
+            return;
         }
         if self.local_press.is_some() || !self.remote_input_allowed() {
             return;
@@ -950,6 +1546,42 @@ impl<'a> ViewerApp<'a> {
             return;
         };
         let now = Instant::now();
+        if self.picture_visible {
+            let Some((x, y)) = self.pointer_position else {
+                self.cancel_picture_pointer(now);
+                return;
+            };
+            let down = state == ElementState::Pressed;
+            let left = button == MouseButton::Left;
+            let close = self.current_layout().picture_close_at(x, y);
+            if down && left && close {
+                self.cancel_picture_pointer(now);
+                self.picture_close_pressed = true;
+                self.request_redraw();
+                return;
+            }
+            let close_armed = std::mem::take(&mut self.picture_close_pressed);
+            if close_armed && !down && left && close {
+                self.close_picture(now);
+                return;
+            }
+            let point = Point {
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+            };
+            let button = if left {
+                PointerButton::Left
+            } else {
+                PointerButton::Other
+            };
+            let event = if down {
+                PointerEvent::Down { point, button }
+            } else {
+                PointerEvent::Up { point, button }
+            };
+            self.event_picture_pointer(event, now);
+            return;
+        }
         if let Some((action, pressed_button)) = self.local_press {
             if state == ElementState::Released && button == pressed_button {
                 self.local_press = None;
@@ -1035,6 +1667,10 @@ impl<'a> ViewerApp<'a> {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.picture_visible {
+            self.wheel_accum = WheelAccumulator::default();
+            return;
+        }
         let overlay = self
             .pointer_position
             .is_some_and(|(x, y)| self.current_layout().overlay_at(x, y));
@@ -1135,6 +1771,27 @@ impl ApplicationHandler<UiCommand> for ViewerApp<'_> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiCommand) {
         match event {
             UiCommand::Frame | UiCommand::StatsUpdated => self.request_redraw(),
+            UiCommand::QualityUpdated => {
+                self.consume_picture_quality();
+                self.request_redraw();
+            }
+            UiCommand::QualitySendFailed => {
+                self.picture_sending = false;
+                self.picture_send_failed = true;
+                self.picture_editor.note_send_failed(Self::PICTURE_EPOCH);
+                self.request_redraw();
+            }
+            UiCommand::QualitySentUnconfirmed => {
+                self.picture_sending = false;
+                self.picture_send_failed = false;
+                self.request_redraw();
+            }
+            UiCommand::SetInputPaused(paused) => {
+                self.set_input_paused(paused, Instant::now());
+            }
+            UiCommand::SetInputToggleAllowed(allowed) => {
+                self.set_input_toggle_allowed(allowed, Instant::now());
+            }
             UiCommand::FramesEnded | UiCommand::Close => {
                 self.send_closed();
                 event_loop.exit();
@@ -1162,6 +1819,7 @@ impl ApplicationHandler<UiCommand> for ViewerApp<'_> {
                 return;
             }
             WindowEvent::Resized(_) => {
+                self.cancel_picture_pointer(Instant::now());
                 // 惰性 resize：把记录的尺寸标脏，下一次 render 里重新 resize surface。
                 // 若在这里直接记成新尺寸，render 会跳过 surface.resize，
                 // softbuffer 仍按旧尺寸取缓冲（或 surface 未设置尺寸时 panic）。
@@ -1171,6 +1829,7 @@ impl ApplicationHandler<UiCommand> for ViewerApp<'_> {
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.cancel_picture_pointer(Instant::now());
                 self.scale_factor = scale_factor;
                 self.surface_size = (0, 0);
                 self.enforce_minimum_client_size();
@@ -1196,6 +1855,7 @@ impl ApplicationHandler<UiCommand> for ViewerApp<'_> {
             }
             WindowEvent::CursorEntered { .. } => self.refresh_overlay(Instant::now()),
             WindowEvent::CursorLeft { .. } => {
+                self.cancel_picture_pointer(Instant::now());
                 self.pointer_position = None;
                 self.release_remote_buttons();
                 self.last_cursor_frame = None;
@@ -1208,6 +1868,7 @@ impl ApplicationHandler<UiCommand> for ViewerApp<'_> {
             }
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
             WindowEvent::Focused(false) => {
+                self.cancel_picture_pointer(Instant::now());
                 self.release_all_remote_input();
                 self.modifiers = 0;
                 self.suppressed_keys.clear();
@@ -1258,17 +1919,20 @@ impl ApplicationHandler<UiCommand> for ViewerApp<'_> {
     }
 }
 
-const PANEL: u32 = 0x000B_205F;
-const HOVER: u32 = 0x0019_3E85;
-const PRESSED: u32 = 0x0024_519E;
-const BORDER: u32 = 0x003B_5CAA;
-const TEXT: u32 = 0x00FA_F2DF;
-const MUTED: u32 = 0x00B4_C1DE;
-const ACCENT: u32 = 0x00FC_7300;
-const SUCCESS: u32 = 0x0079_F7B3;
-const WARNING: u32 = 0x00FF_C46B;
-const PAUSED_PANEL: u32 = 0x004B_2B17;
-const DANGER_PANEL: u32 = 0x004B_2028;
+const PANEL: u32 = 0x0009_152B;
+const HOVER: u32 = 0x001A_2B48;
+const PRESSED: u32 = 0x0022_3C54;
+const BORDER: u32 = 0x0036_4A68;
+const TEXT: u32 = 0x00F3_F6FD;
+const MUTED: u32 = 0x00AD_C0DB;
+const ACCENT: u32 = 0x0075_DFC0;
+const SUCCESS: u32 = 0x008F_F2BE;
+const WARNING: u32 = 0x00FF_AA64;
+const PAUSED_PANEL: u32 = 0x0042_301F;
+const DANGER_PANEL: u32 = 0x003F_2533;
+const DANGER_HOVER: u32 = 0x0055_3042;
+const DANGER_PRESSED: u32 = 0x0064_3648;
+const DANGER_TEXT: u32 = 0x00FF_858B;
 
 fn fill_rect(buffer: &mut [u32], width: u32, height: u32, rect: crate::frame::Rect, color: u32) {
     let x0 = rect.x.min(width);
@@ -1280,7 +1944,10 @@ fn fill_rect(buffer: &mut [u32], width: u32, height: u32, rect: crate::frame::Re
     }
     let row_width = (x1 - x0) as usize;
     for row in y0..y1 {
-        let Some(start) = (row as usize).checked_mul(width as usize) else {
+        let Some(start) = (row as usize)
+            .checked_mul(width as usize)
+            .and_then(|offset| offset.checked_add(x0 as usize))
+        else {
             continue;
         };
         let Some(end) = start.checked_add(row_width) else {
@@ -1433,7 +2100,20 @@ pub(crate) fn build_event_loop() -> anyhow::Result<EventLoop<UiCommand>> {
         builder.with_any_thread(true);
         Ok(builder.build()?)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    {
+        // CLI 把 viewer 窗口跑在名为 `dfy-viewer-ui` 的 OS 线程（非进程主线程），
+        // 而 X11/Wayland 默认只允许在主线程创建事件循环。两者都支持 `any_thread`，
+        // 因此显式开启；否则 Linux 上 `dfy view --ui` 会 panic 并退化成无窗口统计。
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        use winit::platform::x11::EventLoopBuilderExtX11;
+
+        let mut builder = EventLoop::<UiCommand>::with_user_event();
+        EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+        EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+        Ok(builder.build()?)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
     {
         Ok(EventLoop::<UiCommand>::with_user_event().build()?)
     }
@@ -1532,13 +2212,60 @@ mod tests {
     fn recording_app(events: &Rc<RefCell<Vec<ViewerEvent>>>) -> ViewerApp<'static> {
         let events = Rc::clone(events);
         ViewerApp::new(
-            ViewerConfig::default(),
+            ViewerConfig::default().with_input_toggle_allowed(true),
             EventSink::Callback(Box::new(move |event| {
                 events.borrow_mut().push(event);
                 ViewerControl::Continue
             })),
             Arc::new(FrameMailbox::new()),
         )
+    }
+
+    #[test]
+    fn disconnect_focus_and_theme_leave_remote_image_untouched() {
+        let width = 1000;
+        let height = 600;
+        let marker = 0x0012_3456;
+        let stats = RenderStats::default();
+        let mut toolbar = ToolbarState::new(false);
+        toolbar.set_focused(true, Instant::now());
+        let layout = ToolbarLayout::new(width, height, 1.0, false, false, true);
+        let disconnect = layout
+            .control(ToolbarAction::Disconnect)
+            .expect("disconnect");
+        let overlay = OverlaySnapshot {
+            editor: PictureEditor::new().snapshot(0),
+            sending: false,
+            send_failed: false,
+            toolbar,
+            hovered_action: Some(ToolbarAction::Disconnect),
+            local_press: None,
+            toolbar_focus_index: ToolbarAction::ALL
+                .iter()
+                .position(|action| *action == ToolbarAction::Disconnect)
+                .expect("disconnect index"),
+            fullscreen: false,
+            paused: false,
+            input_toggle_allowed: true,
+            frame_size: None,
+            stats: &stats,
+            scale_factor: 1.0,
+            picture_visible: false,
+            picture_focused: false,
+            picture_close_pressed: false,
+        };
+        let mut pixels = vec![marker; (width * height) as usize];
+        ViewerApp::paint_overlays(&mut pixels, width, height, &layout, None, &overlay);
+        let pixel = |x, y| pixels[(y * width + x) as usize];
+        assert_eq!(pixel(disconnect.x, disconnect.y), ACCENT);
+        assert_eq!(pixel(disconnect.x + 2, disconnect.y + 2), DANGER_HOVER);
+        let first_below_toolbar = layout.bar().y + layout.bar().height;
+        // Existing footer is at the bottom; all main image rows must remain exact.
+        assert!(
+            pixels[(first_below_toolbar * width) as usize..((height - 20) * width) as usize]
+                .iter()
+                .all(|pixel| *pixel == marker)
+        );
     }
 
     #[test]
@@ -1572,6 +2299,46 @@ mod tests {
                 modifiers: app.modifiers,
             }]
         );
+    }
+
+    #[test]
+    fn view_only_mode_ignores_toolbar_and_keyboard_control_toggles() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink_events = Rc::clone(&events);
+        let mut app = ViewerApp::new(
+            ViewerConfig::default().with_input_paused(true),
+            EventSink::Callback(Box::new(move |event| {
+                sink_events.borrow_mut().push(event);
+                ViewerControl::Continue
+            })),
+            Arc::new(FrameMailbox::new()),
+        );
+        let now = Instant::now();
+        assert!(app.input_gate.paused());
+        app.activate_toolbar(ToolbarAction::ToggleInput, now);
+        assert!(app.input_gate.paused());
+        app.modifiers = (1u8 << 0) | (1u8 << 1) | (1u8 << 2);
+        app.on_key(KeyCode::KeyQ, ElementState::Pressed, false);
+        assert!(app.input_gate.paused());
+        assert!(events.borrow().is_empty());
+
+        app.set_input_toggle_allowed(true, now);
+        assert!(app.input_gate.paused());
+        app.activate_toolbar(ToolbarAction::ToggleInput, now);
+        assert!(!app.input_gate.paused());
+        assert_eq!(&*events.borrow(), &[ViewerEvent::ToggleControl]);
+    }
+
+    #[test]
+    fn manager_can_initialize_viewer_input_paused() {
+        let mut app = ViewerApp::new(
+            ViewerConfig::default().with_input_paused(true),
+            EventSink::Callback(Box::new(|_| ViewerControl::Continue)),
+            Arc::new(FrameMailbox::new()),
+        );
+        assert!(app.input_gate.paused());
+        app.set_input_paused(false, Instant::now());
+        assert!(!app.input_gate.paused());
     }
 
     #[test]
@@ -1715,5 +2482,363 @@ mod tests {
     #[test]
     fn app_icon_decodes_cleanly() {
         assert!(load_app_icon().is_some());
+    }
+
+    #[test]
+    fn picture_action_releases_inputs_then_blocks_them_until_close() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut app = recording_app(&events);
+        app.frame_size = Some((1280, 720));
+        app.last_cursor_frame = Some((10, 20));
+        app.on_key(KeyCode::KeyA, ElementState::Pressed, false);
+        app.remote_buttons.insert(1);
+        events.borrow_mut().clear();
+
+        app.activate_toolbar(ToolbarAction::Picture, Instant::now());
+        assert!(app.picture_visible);
+        assert!(app.picture_focused);
+        assert!(!app.input_gate.allows_remote_input());
+        assert!(app.remote_keys.is_empty());
+        assert!(app.remote_buttons.is_empty());
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                ViewerEvent::Mouse {
+                    x: 10,
+                    y: 20,
+                    width: 1280,
+                    height: 720,
+                    button: Some(1),
+                    down: false,
+                },
+                ViewerEvent::Key {
+                    usage: 0x04,
+                    down: false,
+                    modifiers: 0,
+                },
+            ]
+        );
+
+        events.borrow_mut().clear();
+        app.on_key(KeyCode::KeyA, ElementState::Pressed, false);
+        app.on_key(KeyCode::KeyA, ElementState::Pressed, true);
+        app.on_key(KeyCode::KeyA, ElementState::Released, false);
+        app.on_mouse_input(ElementState::Pressed, MouseButton::Left);
+        app.on_mouse_input(ElementState::Released, MouseButton::Left);
+        app.on_wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert!(events.borrow().is_empty());
+        assert!(!app.input_gate.allows_remote_input());
+
+        app.on_key(KeyCode::ShiftLeft, ElementState::Pressed, false);
+        assert_eq!(
+            app.modifiers, 0,
+            "local modifier must never enter the remote mask"
+        );
+        app.on_key(KeyCode::Escape, ElementState::Pressed, false);
+        assert!(!app.picture_visible);
+        assert!(events.borrow().is_empty());
+        app.on_key(KeyCode::Escape, ElementState::Released, false);
+        assert!(events.borrow().is_empty());
+
+        app.on_key(KeyCode::KeyA, ElementState::Pressed, false);
+        assert_eq!(
+            &*events.borrow(),
+            &[ViewerEvent::Key {
+                usage: 0x04,
+                down: true,
+                modifiers: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn actual_picture_keys_emit_only_explicit_gated_quality_events() {
+        use crate::{QualityControlRequest, QualityControlStatus, VideoConfigSnapshot};
+        for (allowed, use_reset, expected) in [
+            (
+                true,
+                false,
+                Some(ViewerEvent::QualityControlApply(
+                    QualityControlRequest::apply(30, 15000, 1920, 1080).unwrap(),
+                )),
+            ),
+            (true, true, Some(ViewerEvent::QualityControlReset)),
+            (false, false, None),
+        ] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let mut app = recording_app(&events);
+            app.mailbox.store_quality(QualityControlStatus {
+                configured: Some(VideoConfigSnapshot::new(1920, 1080, 60, 8000)),
+                can_request: allowed,
+            });
+            app.consume_picture_quality();
+            app.activate_toolbar(ToolbarAction::Picture, Instant::now());
+            for _ in 0..4 {
+                app.on_key(KeyCode::Tab, ElementState::Pressed, false);
+                app.on_key(KeyCode::Tab, ElementState::Released, false);
+            }
+            for code in [KeyCode::Digit3, KeyCode::Digit0] {
+                app.on_key(code, ElementState::Pressed, false);
+                app.on_key(code, ElementState::Released, false);
+            }
+            app.on_key(KeyCode::Tab, ElementState::Pressed, false);
+            app.on_key(KeyCode::Tab, ElementState::Released, false);
+            for code in [
+                KeyCode::Digit1,
+                KeyCode::Digit5,
+                KeyCode::Digit0,
+                KeyCode::Digit0,
+                KeyCode::Digit0,
+            ] {
+                app.on_key(code, ElementState::Pressed, false);
+                app.on_key(code, ElementState::Released, false);
+            }
+            app.mailbox.store_quality(QualityControlStatus {
+                configured: Some(VideoConfigSnapshot::new(1280, 720, 45, 5500)),
+                can_request: allowed,
+            });
+            app.consume_picture_quality();
+            for _ in 0..if use_reset { 4 } else { 3 } {
+                app.on_key(KeyCode::Tab, ElementState::Pressed, false);
+                app.on_key(KeyCode::Tab, ElementState::Released, false);
+            }
+            assert!(events.borrow().is_empty());
+            app.on_key(KeyCode::Enter, ElementState::Pressed, false);
+            app.on_key(KeyCode::Enter, ElementState::Pressed, true);
+            app.on_key(KeyCode::Enter, ElementState::Released, false);
+            assert_eq!(events.borrow().as_slice(), expected.as_slice());
+            assert!(app.picture_visible);
+            app.on_key(KeyCode::Escape, ElementState::Pressed, false);
+            app.on_key(KeyCode::Escape, ElementState::Released, false);
+            assert!(!app.picture_visible);
+            assert_eq!(events.borrow().as_slice(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn picture_pointer_edits_two_fields_and_cancels_mismatched_or_moved_clicks() {
+        use crate::{QualityControlRequest, QualityControlStatus, VideoConfigSnapshot};
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut app = recording_app(&events);
+        app.surface_size = (800, 600);
+        app.mailbox.store_quality(QualityControlStatus {
+            configured: Some(VideoConfigSnapshot::new(1920, 1080, 60, 8000)),
+            can_request: true,
+        });
+        app.consume_picture_quality();
+        app.activate_toolbar(ToolbarAction::Picture, Instant::now());
+        let l = app.picture_editor_layout();
+        let xy = |r: EditorRect| {
+            assert!(r.w > 0 && r.h > 0);
+            (r.x as f64 + 2., r.y as f64 + 2.)
+        };
+        let press = |app: &mut ViewerApp<'_>, r, down| {
+            app.pointer_position = Some(xy(r));
+            app.on_mouse_input(
+                if down {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                },
+                MouseButton::Left,
+            );
+        };
+        for (r, digits) in [
+            (l.fps, &[KeyCode::Digit3, KeyCode::Digit0][..]),
+            (
+                l.bitrate,
+                &[
+                    KeyCode::Digit1,
+                    KeyCode::Digit5,
+                    KeyCode::Digit0,
+                    KeyCode::Digit0,
+                    KeyCode::Digit0,
+                ][..],
+            ),
+        ] {
+            press(&mut app, r, true);
+            press(&mut app, r, false);
+            for &code in digits {
+                app.on_key(code, ElementState::Pressed, false);
+                app.on_key(code, ElementState::Released, false);
+            }
+        }
+        assert!(events.borrow().is_empty());
+        press(&mut app, l.apply, true);
+        press(&mut app, l.reset, false);
+        press(&mut app, l.apply, true);
+        let (x, y) = xy(l.reset);
+        app.event_picture_pointer(
+            PointerEvent::Move {
+                point: Point {
+                    x: x as i32,
+                    y: y as i32,
+                },
+            },
+            Instant::now(),
+        );
+        press(&mut app, l.apply, false);
+        press(&mut app, l.apply, true);
+        app.cancel_picture_pointer(Instant::now());
+        press(&mut app, l.apply, false);
+        assert!(events.borrow().is_empty());
+        press(&mut app, l.apply, true);
+        press(&mut app, l.apply, false);
+        press(&mut app, l.apply, true);
+        press(&mut app, l.apply, false);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[ViewerEvent::QualityControlApply(
+                QualityControlRequest::apply(30, 15000, 1920, 1080).unwrap()
+            )]
+        );
+    }
+
+    #[test]
+    fn picture_overlay_is_painted_with_existing_helpers() {
+        let width = 1000;
+        let height = 600;
+        let marker = 0x0012_3456;
+        let stats = RenderStats::default();
+        let layout = ToolbarLayout::new(width, height, 1.0, false, false, true);
+        let dialog = layout.picture_dialog().expect("picture dialog");
+        let overlay = OverlaySnapshot {
+            editor: PictureEditor::new().snapshot(0),
+            sending: false,
+            send_failed: false,
+            toolbar: ToolbarState::new(false),
+            hovered_action: None,
+            local_press: None,
+            toolbar_focus_index: 0,
+            fullscreen: false,
+            paused: false,
+            input_toggle_allowed: true,
+            frame_size: None,
+            stats: &stats,
+            scale_factor: 1.0,
+            picture_visible: true,
+            picture_focused: true,
+            picture_close_pressed: false,
+        };
+        let mut pixels = vec![marker; (width * height) as usize];
+
+        ViewerApp::paint_overlays(&mut pixels, width, height, &layout, None, &overlay);
+
+        let pixel = |x, y| pixels[(y * width + x) as usize];
+        assert_ne!(pixel(dialog.x, dialog.y), marker);
+        assert_eq!(pixel(dialog.x, dialog.y + dialog.height), marker);
+    }
+
+    #[test]
+    fn quality_presets_render_unclipped_at_minimum_normal_and_hidpi_sizes() {
+        use crate::session_picture_controls::QualityPreset;
+
+        for (width, height, scale) in [(640, 360, 1.0), (1440, 900, 1.0), (1120, 630, 1.75)] {
+            let layout = ToolbarLayout::new(width, height, scale, false, false, true);
+            let dialog = layout.picture_dialog().expect("quality dialog");
+            let controls = ViewerApp::picture_controls(dialog);
+            let chip_fields = [
+                PictureField::Smooth,
+                PictureField::Standard,
+                PictureField::Sharp,
+                PictureField::Custom,
+            ];
+            for field in chip_fields {
+                let r = controls
+                    .iter()
+                    .find(|(candidate, _)| *candidate == field)
+                    .unwrap()
+                    .1;
+                assert!(r.width > 0 && r.height > 0);
+                assert!(r.x >= dialog.x && r.y >= dialog.y);
+                assert!(
+                    i64::from(r.x) + i64::from(r.width)
+                        <= i64::from(dialog.x) + i64::from(dialog.width)
+                );
+                let label = ViewerApp::picture_preset_label(field).unwrap();
+                assert!(
+                    crate::overlay_text::text_width(label, layout.stats_font_scale())
+                        <= f64::from(r.width.saturating_sub(8)),
+                    "{label} clips at {width}x{height} scale {scale}"
+                );
+            }
+            for (i, (_, a)) in controls.iter().enumerate() {
+                for (_, b) in controls.iter().skip(i + 1) {
+                    let overlap = a.x < b.x + b.width
+                        && b.x < a.x + a.width
+                        && a.y < b.y + b.height
+                        && b.y < a.y + a.height;
+                    assert!(
+                        !overlap,
+                        "quality controls overlap at {width}x{height} scale {scale}"
+                    );
+                }
+            }
+            let reset = controls
+                .iter()
+                .find(|(field, _)| *field == PictureField::Reset)
+                .unwrap()
+                .1;
+            assert!(
+                crate::overlay_text::text_width("恢复主机默认", layout.stats_font_scale())
+                    <= f64::from(reset.width.saturating_sub(8))
+            );
+
+            let mut editor = PictureEditor::new();
+            editor.start_session(1, true);
+            editor.host_config(
+                1,
+                PictureConfig {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    kbps: 8_000,
+                },
+                true,
+            );
+            let summary = ViewerApp::picture_draft_summary(&editor.snapshot(0));
+            assert!(
+                crate::overlay_text::text_width(&summary, layout.stats_font_scale())
+                    <= f64::from(dialog.width.saturating_sub(20))
+            );
+
+            let stats = RenderStats::default();
+            let overlay = OverlaySnapshot {
+                editor: editor.snapshot(0),
+                sending: false,
+                send_failed: false,
+                toolbar: ToolbarState::new(false),
+                hovered_action: None,
+                local_press: None,
+                toolbar_focus_index: 0,
+                fullscreen: false,
+                paused: false,
+                input_toggle_allowed: true,
+                frame_size: None,
+                stats: &stats,
+                scale_factor: scale,
+                picture_visible: true,
+                picture_focused: true,
+                picture_close_pressed: false,
+            };
+            let mut pixels = vec![0x0012_3456; (width * height) as usize];
+            ViewerApp::paint_overlays(&mut pixels, width, height, &layout, None, &overlay);
+            assert_ne!(
+                pixels[(dialog.y as u32 * width + dialog.x as u32) as usize],
+                0x0012_3456
+            );
+
+            for (fps, preset) in [
+                (30, QualityPreset::Smooth),
+                (60, QualityPreset::Standard),
+                (120, QualityPreset::Custom),
+            ] {
+                let summary = format!("草稿：{:?} · {} FPS / 8000 kbps", preset, fps);
+                assert!(
+                    crate::overlay_text::text_width(&summary, layout.stats_font_scale())
+                        <= f64::from(dialog.width.saturating_sub(20))
+                );
+            }
+        }
     }
 }

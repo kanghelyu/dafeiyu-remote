@@ -227,6 +227,50 @@ mod tests {
     }
 
     #[test]
+    fn bundled_font_covers_every_glyph_used_by_the_ui() {
+        // The font is a Noto Sans SC subset; a character missing from it renders
+        // as a blank box-free gap (e.g. "省流" silently became "流"). Scan the
+        // crate's own sources so a newly added label cannot ship unreadable.
+        let mut characters = std::collections::BTreeSet::new();
+        let mut pending = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                characters.extend(
+                    source
+                        .chars()
+                        .filter(|character| !character.is_ascii() && !character.is_whitespace()),
+                );
+            }
+        }
+        assert!(!characters.is_empty(), "no non-ASCII UI characters found");
+        let missing: Vec<char> = characters
+            .into_iter()
+            .filter(|character| {
+                let glyph = rasterize(*character, 16);
+                glyph.alpha.iter().all(|alpha| *alpha == 0)
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "bundled UI font is missing glyphs: {missing:?}"
+        );
+    }
+
+    #[test]
     fn truncation_fits_and_preserves_short_text() {
         assert_eq!(truncate("连接状态", 14, 400.0), "连接状态");
         let long = truncate("一条很长的中继服务器名称", 14, 60.0);

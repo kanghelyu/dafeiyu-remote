@@ -483,6 +483,103 @@ pub fn startup_status() -> Result<bool> {
     startup_registered()
 }
 
+/// Read the saved host profile and run `dfy agent` in the foreground.
+///
+/// The login item starts this through the app bundle so the agent inherits the
+/// bundle's TCC identity. `--host-only` 与 UU Remote 的后台服务一样是无界面的：
+/// 它只转发子进程的日志，收到 SIGTERM 时把子进程一起收掉。
+pub fn host_only(config: &Path) -> Result<()> {
+    use std::io::Write as _;
+
+    let config = absolute_config(config)?;
+    let profile = load_profile(&config)?;
+    let bytes = Zeroizing::new(dfy_secrets::unprotect(
+        "remote.dafeiyu.host",
+        &account_for(&config)?,
+        &profile.credential,
+    )?);
+    let password = String::from_utf8(bytes.to_vec()).context("后台会话口令格式无效")?;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let mut command = Command::new(&exe);
+    command.arg("agent");
+    command.arg("--password-stdin");
+    command.arg("--host").arg(&profile.host);
+    command.arg("--port").arg(profile.port.to_string());
+    command
+        .arg("--fps")
+        .arg(profile.fps.to_string())
+        .arg("--bitrate-kbps")
+        .arg(profile.bitrate_kbps.to_string());
+    command.arg("--monitor").arg(profile.monitor.to_string());
+    if profile.virtual_displays > 0 {
+        command
+            .arg("--virtual-displays")
+            .arg(profile.virtual_displays.to_string());
+        command
+            .arg("--virtual-monitor")
+            .arg(profile.virtual_monitor.to_string());
+        command
+            .arg("--virtual-width")
+            .arg(profile.virtual_width.to_string())
+            .arg("--virtual-height")
+            .arg(profile.virtual_height.to_string())
+            .arg("--virtual-refresh-hz")
+            .arg(profile.virtual_refresh_hz.to_string())
+            .arg("--virtual-dpi")
+            .arg(profile.virtual_dpi.to_string())
+            .arg("--virtual-name")
+            .arg(&profile.virtual_name);
+    }
+    if profile.allow_input {
+        command.arg("--allow-input");
+    }
+    if profile.allow_clipboard {
+        command.arg("--allow-clipboard");
+    }
+    if profile.audio_out {
+        command.arg("--audio-out");
+    }
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("启动被控端失败：{}", exe.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let line = format!("{password}\n");
+        if stdin.write_all(line.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("写入会话口令失败");
+        }
+    }
+    eprintln!(
+        "后台被控端已启动：{}:{}（无界面模式）",
+        profile.host, profile.port
+    );
+    #[cfg(unix)]
+    {
+        loop {
+            if let Some(status) = child.try_wait().context("等待被控端退出失败")? {
+                if status.success() {
+                    return Ok(());
+                }
+                bail!("被控端进程已退出（{status}）");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let status = child.wait().context("等待被控端退出失败")?;
+        if !status.success() {
+            bail!("被控端进程已退出（{status}）");
+        }
+        Ok(())
+    }
+}
+
 fn account_for(config: &Path) -> Result<String> {
     Ok(hex::encode(
         blake3::hash(config.to_string_lossy().as_bytes()).as_bytes(),
@@ -1760,20 +1857,54 @@ fn launchd_output_is_not_loaded(output: &std::process::Output) -> bool {
 
 #[cfg(target_os = "macos")]
 fn startup_registered() -> Result<bool> {
-    let output = Command::new("launchctl")
-        .args([
-            "print",
-            &format!("gui/{}/{SERVICE}", unsafe { libc::getuid() }),
-        ])
+    Ok(launch_agent_loaded(unsafe { libc::getuid() }))
+}
+
+/// plist 是否真的被 launchd 加载。找不到 launchctl（受限环境、容器里）时按"已注册"
+/// 处理——用户可能在任何时刻登录，把状态判成里外两种都会误导。
+#[cfg(target_os = "macos")]
+fn launch_agent_loaded(uid: u32) -> bool {
+    match Command::new("launchctl")
+        .args(["print", &format!("gui/{uid}/{SERVICE}")])
         .output()
-        .context("launchctl 不存在")?;
-    if output.status.success() {
-        Ok(true)
-    } else if launchd_output_is_not_loaded(&output) {
-        Ok(false)
-    } else {
-        bail!("查询 LaunchAgent 状态失败：{}", output.status)
+    {
+        Ok(output) => {
+            output.status.success() || !launchd_output_is_not_loaded(&output)
+        }
+        Err(_) => true,
     }
+}
+
+/// Run the host through the *app bundle* so macOS attributes the TCC checks to
+/// `remote.dafeiyu.app` instead of the nested `dfy` helper (UU Remote does the same
+/// with `UURemoteService`). SSH and launchd both start processes outside the GUI
+/// session, and the Accessibility check there resolves to the helper's own code
+/// identity, which the app's grant never matches.
+#[cfg(target_os = "macos")]
+fn restart_via_bundle(exe: &Path) -> Result<bool> {
+    let Some(main) = bundle_main_executable(exe) else {
+        return Ok(false);
+    };
+    let mut command = Command::new(&main);
+    command.arg("--permissions");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .with_context(|| format!("启动 {} 失败", main.display()))?;
+    Ok(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restart_via_bundle(_exe: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+fn launch_self_when_ready(exe: &Path) -> Result<()> {
+    restart_via_bundle(exe)?;
+    Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -1922,16 +2053,104 @@ fn systemd_quote(text: &str) -> Result<String> {
     ))
 }
 
+/// 可执行文件若位于某个 `.app` 包内，读取该应用包的 `CFBundleIdentifier`。
+///
+/// macOS 的 TCC 权限按「代码归属的应用」记录：从 `.app` 包内启动的进程会被归到
+/// 应用包（用户只需在系统设置里给应用授权一次），而散放在 `/usr/local/bin` 的
+/// 可执行文件则没有这层归属。开机自启的 LaunchAgent 需要与图形界面进程使用同一
+/// 身份，所以在写 plist 时把外层应用包的 bundle id 一并告诉 launchd
+/// （`AssociatedBundleIdentifiers`，与 UU 远程等远控软件的做法一致）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_bundle_for_exe(exe: &Path) -> Option<PathBuf> {
+    let mut current = exe.parent();
+    while let Some(dir) = current {
+        if dir.extension().is_some_and(|ext| ext == "app") {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn bundle_info_value(bundle: &Path, key: &str) -> Option<String> {
+    let info = bundle.join("Contents/Info.plist");
+    let text = fs::read_to_string(&info).ok()?;
+    let rest = text.split(&format!("<key>{key}</key>")).nth(1)?;
+    let value = rest.split("<string>").nth(1)?;
+    Some(value.split("</string>").next()?.trim().to_owned())
+}
+
+fn bundle_identifier_for_exe(exe: &Path) -> Option<String> {
+    bundle_info_value(&app_bundle_for_exe(exe)?, "CFBundleIdentifier")
+}
+
+/// UU Remote–style login item: run the *bundle's own* main executable in headless
+/// host mode instead of the nested `dfy` helper. macOS attributes Accessibility to
+/// the code identity of the program launchd starts, so only the app itself (or a
+/// child it spawns) inherits the grant the user made for the app bundle.
+fn bundle_main_executable(exe: &Path) -> Option<PathBuf> {
+    let bundle = app_bundle_for_exe(exe)?;
+    let name = bundle_info_value(&bundle, "CFBundleExecutable")?;
+    Some(bundle.join("Contents/MacOS").join(name))
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn launch_agent_plist(exe: &Path, config: &Path) -> Result<String> {
-    let exe = xml_escape(&exe.to_string_lossy())?;
-    let config = xml_escape(&config.to_string_lossy())?;
+    let bundle = bundle_identifier_for_exe(exe);
+    // UU Remote 的做法：登录项跑应用包内的主可执行文件（--host-only 无界面模式），
+    // 由它再 spawn `dfy agent`；这样子进程继承应用包的 TCC 身份（辅助功能授权才生效）。
+    // 只有当 exe 不在应用包里（开发构建/其他安装方式）时才退回 `dfy host run`。
+    let (program, arguments) = match bundle_main_executable(exe) {
+        Some(main) => (
+            main,
+            vec![
+                "--host-only".to_owned(),
+                config.to_string_lossy().into_owned(),
+            ],
+        ),
+        None => (
+            exe.to_path_buf(),
+            vec![
+                "host".to_owned(),
+                "run".to_owned(),
+                "--config".to_owned(),
+                config.to_string_lossy().into_owned(),
+            ],
+        ),
+    };
+    let program = xml_escape(&program.to_string_lossy())?;
+    let mut arguments_xml = String::new();
+    for argument in &arguments {
+        arguments_xml.push_str(&format!("<string>{}</string>", xml_escape(argument)?));
+    }
+    let bundle_block = match &bundle {
+        Some(identifier) => format!(
+            "<key>AssociatedBundleIdentifiers</key><array><string>{}</string></array>\n",
+            xml_escape(identifier)?
+        ),
+        None => String::new(),
+    };
+    // 登录项没有终端可看输出：把被控端的日志落到固定文件，便于用户和我们排查
+    // 「授权后为什么还是不能控制」这类问题（UU 也把服务日志写进 ~/Library/Logs）。
+    let log_block = match std::env::var_os("HOME") {
+        Some(home) => {
+            let log = PathBuf::from(home).join("Library/Logs/remote.dafeiyu.host.log");
+            let log = xml_escape(&log.to_string_lossy())?;
+            format!(
+                "<key>StandardOutPath</key><string>{log}</string>\n<key>StandardErrorPath</key><string>{log}</string>\n"
+            )
+        }
+        None => String::new(),
+    };
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>{SERVICE}</string>
-<key>ProgramArguments</key><array><string>{exe}</string><string>host</string><string>run</string><string>--config</string><string>{config}</string></array>
+<key>ProgramArguments</key><array><string>{program}</string>{arguments_xml}</array>
+{bundle_block}{log_block}<key>LimitLoadToSessionType</key><array><string>LoginWindow</string><string>Aqua</string></array>
+<key>ProcessType</key><string>Interactive</string>
+<key>ThrottleInterval</key><integer>5</integer>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict></plist>

@@ -12,15 +12,19 @@ Build an Inno Setup installer for dfy.exe and dfy-relay.exe.
   --version VERSION  Semantic version, optional v prefix (required)
   --output-dir DIR   Destination directory (required)
   --target TARGET    x86_64-pc-windows-msvc (default) or x86_64-pc-windows-gnu
+  --vdisplay-dir DIR Optional signed virtual display package (dfy-vdisplay.inf,
+                     dfy-vdisplay.dll, dfy-vdisplay.cat); when given, the installer
+                     ships the IddCx driver payload and an elevated install helper.
 EOF
 }
-BINARY_DIR="" VERSION="" OUTPUT_DIR="" TARGET="x86_64-pc-windows-msvc"
+BINARY_DIR="" VERSION="" OUTPUT_DIR="" TARGET="x86_64-pc-windows-msvc" VDISPLAY_DIR=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --binary-dir) [ "$#" -ge 2 ] || die "--binary-dir requires a value"; BINARY_DIR="$2"; shift 2 ;;
     --version) [ "$#" -ge 2 ] || die "--version requires a value"; VERSION="$2"; shift 2 ;;
     --output-dir) [ "$#" -ge 2 ] || die "--output-dir requires a value"; OUTPUT_DIR="$2"; shift 2 ;;
     --target) [ "$#" -ge 2 ] || die "--target requires a value"; TARGET="$2"; shift 2 ;;
+    --vdisplay-dir) [ "$#" -ge 2 ] || die "--vdisplay-dir requires a value"; VDISPLAY_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -60,6 +64,19 @@ if [ -f "$BINARY_DIR/dfy-manager.exe" ]; then
 fi
 install -m 0644 "$ROOT/packaging/windows/dfy.ico" "$STAGE/dfy.ico"
 stage_docs "$ROOT" "$STAGE/docs"
+if [ -n "$VDISPLAY_DIR" ]; then
+  for artifact in dfy-vdisplay.inf dfy-vdisplay.dll dfy-vdisplay.cat; do
+    [ -s "$VDISPLAY_DIR/$artifact" ] || die "--vdisplay-dir is missing $artifact"
+  done
+  mkdir -p "$STAGE/driver" "$STAGE/tools"
+  install -m 0644 "$VDISPLAY_DIR/dfy-vdisplay.inf" "$VDISPLAY_DIR/dfy-vdisplay.dll" "$VDISPLAY_DIR/dfy-vdisplay.cat" "$STAGE/driver/"
+  install -m 0644 "$ROOT/packaging/windows/install-vdisplay.cmd" "$STAGE/driver/install-vdisplay.cmd"
+  install -m 0644 "$ROOT/docs/VIRTUAL-DISPLAY-WINDOWS.md" "$STAGE/docs/VIRTUAL-DISPLAY-WINDOWS.md"
+  DEVCON="${DEVCON:-/c/Program Files (x86)/Windows Kits/10/Tools/10.0.26100.0/x64/devcon.exe}"
+  [ -s "$DEVCON" ] || die "devcon.exe not found (set DEVCON to its full path)"
+  install -m 0644 "$DEVCON" "$STAGE/tools/devcon.exe"
+  ISCC_EXTRA_ARGS+=("/DHasDriver=1")
+fi
 mkdir -p "$OUTPUT_DIR"
 SOURCE_WIN="$(cygpath -aw "$STAGE")"
 OUTPUT_WIN="$(cygpath -aw "$OUTPUT_DIR")"
@@ -72,5 +89,13 @@ INSTALLER="$OUTPUT_DIR/dafeiyu-${VERSION}-windows-x86_64-setup.exe"
 [ -s "$INSTALLER" ] || die "Inno Setup returned success without producing $INSTALLER"
 printf '%s  %s\n' "$(sha256sum "$INSTALLER" | awk '{print $1}')" "$(basename "$INSTALLER")" \
   > "$INSTALLER.sha256"
+INFO_FILE="$OUTPUT_DIR/BUILD-INFO-windows-x86_64.txt"
 write_build_info "$OUTPUT_DIR" "$VERSION" "$TARGET" "unsigned (no Windows signing secret supported)" "BUILD-INFO-windows-x86_64.txt"
+if [ -n "$VDISPLAY_DIR" ]; then
+  {
+    printf 'Virtual display driver payload:\n'
+    (cd "$VDISPLAY_DIR" && sha256sum dfy-vdisplay.inf dfy-vdisplay.dll dfy-vdisplay.cat)
+    printf 'Driver signing: see dfy-vdisplay.cat; test-signed packages need Windows test signing\n'
+  } >> "$INFO_FILE"
+fi
 printf 'Created %s\n' "$INSTALLER"

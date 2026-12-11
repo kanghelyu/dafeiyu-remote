@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="viewer_host_input" type="id" />
+    <item name="viewer_port_input" type="id" />
+    <item name="viewer_password_input" type="id" />
+    <item name="viewer_fingerprint_input" type="id" />
+    <item name="viewer_device_name_input" type="id" />
+</resources>

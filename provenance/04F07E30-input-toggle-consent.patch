@@ -1,0 +1,448 @@
+--- a/crates/dfy-ui/src/lib.rs
++++ b/crates/dfy-ui/src/lib.rs
+@@ -146,6 +146,9 @@
+     pub fullscreen: bool,
+     /// 本地输入是否在首帧暂停；CLI 会在握手后按用户请求与 Host 授权设置。
+     pub input_paused_on_start: bool,
++    /// Whether this session may toggle local keyboard and mouse forwarding.
++    /// Enable only after local consent and host authorization.
++    pub input_toggle_allowed: bool,
+     /// 是否在窗口标题里显示「画面尺寸 · FPS · 单帧渲染耗时」。
+     ///
+     /// 关闭（默认）时标题保持 [`ViewerConfig::title`] 不变；开启时每 500ms 最多刷新一次。
+@@ -196,6 +199,13 @@
+         self
+     }
+ 
++    /// Allow local input toggling after session consent and host authorization.
++    #[must_use]
++    pub fn with_input_toggle_allowed(mut self, allowed: bool) -> Self {
++        self.input_toggle_allowed = allowed;
++        self
++    }
++
+     /// 设置是否在标题栏显示统计。
+     #[must_use]
+     pub fn with_stats(mut self, show_stats: bool) -> Self {
+@@ -243,6 +253,7 @@
+             initial_size: Self::DEFAULT_INITIAL_SIZE,
+             fullscreen: false,
+             input_paused_on_start: false,
++            input_toggle_allowed: false,
+             show_stats: false,
+             scale: None,
+         }
+@@ -481,6 +492,17 @@
+         }
+     }
+ 
++    /// Synchronize whether this authenticated session may expose the local input toggle.
++    pub fn set_input_toggle_allowed(&self, allowed: bool) {
++        if self
++            .proxy
++            .send_event(UiCommand::SetInputToggleAllowed(allowed))
++            .is_err()
++        {
++            tracing::debug!("viewer 事件循环已退出，忽略输入权限更新");
++        }
++    }
++
+     /// Synchronize the local input toggle with authenticated session consent.
+     pub fn set_input_paused(&self, paused: bool) {
+         if self
+@@ -541,6 +563,7 @@
+         let default = ViewerConfig::default();
+         assert!(!default.fullscreen);
+         assert!(!default.input_paused_on_start);
++        assert!(!default.input_toggle_allowed);
+         assert!(!default.show_stats);
+         assert_eq!(default.scale, None);
+         assert_eq!(default.initial_size, (1280, 720));
+@@ -563,12 +586,14 @@
+             .with_initial_size(1920, 1080)
+             .with_fullscreen(true)
+             .with_input_paused(true)
++            .with_input_toggle_allowed(true)
+             .with_stats(true)
+             .with_scale(Some(2.0));
+         assert_eq!(config.title, "测试");
+         assert_eq!(config.initial_size, (1920, 1080));
+         assert!(config.fullscreen);
+         assert!(config.input_paused_on_start);
++        assert!(config.input_toggle_allowed);
+         assert!(config.show_stats);
+         assert_eq!(config.scale, Some(2.0));
+     }
+--- a/crates/dfy-ui/src/mailbox.rs
++++ b/crates/dfy-ui/src/mailbox.rs
+@@ -29,6 +29,7 @@
+     QualitySendFailed,
+     QualitySentUnconfirmed,
+     SetInputPaused(bool),
++    SetInputToggleAllowed(bool),
+ }
+ 
+ /// 只保留最新一帧的邮箱（可跨线程共享）。
+--- a/crates/dfy-ui/src/app.rs
++++ b/crates/dfy-ui/src/app.rs
+@@ -88,6 +88,7 @@
+     toolbar_focus_index: usize,
+     fullscreen: bool,
+     paused: bool,
++    input_toggle_allowed: bool,
+     frame_size: Option<(u32, u32)>,
+     stats: &'a RenderStats,
+     scale_factor: f64,
+@@ -147,7 +148,8 @@
+         mailbox: Arc<FrameMailbox>,
+     ) -> Self {
+         let fullscreen = config.fullscreen;
+-        let input_paused_on_start = config.input_paused_on_start;
++        let input_toggle_allowed = config.input_toggle_allowed;
++        let input_paused_on_start = config.input_paused_on_start || !input_toggle_allowed;
+         Self {
+             surface: None,
+             context: None,
+@@ -477,6 +479,7 @@
+             toolbar_focus_index: self.toolbar_focus_index,
+             fullscreen: self.fullscreen,
+             paused: self.input_gate.paused(),
++            input_toggle_allowed: self.config.input_toggle_allowed,
+             frame_size: self.frame_size,
+             stats: &self.stats,
+             scale_factor: self.scale_factor,
+@@ -574,6 +577,8 @@
+                     .is_some_and(|(pressed_action, _)| pressed_action == action);
+                 let focused = overlay.toolbar.focused() && overlay.toolbar_focus_index == index;
+                 let disconnect = action == ToolbarAction::Disconnect;
++                let input_unavailable =
++                    action == ToolbarAction::ToggleInput && !overlay.input_toggle_allowed;
+                 let fill = match (disconnect, pressed, hovered) {
+                     (true, true, _) => Some(DANGER_PRESSED),
+                     (true, false, true) => Some(DANGER_HOVER),
+@@ -593,9 +598,20 @@
+                     width,
+                     height,
+                     rect,
+-                    layout.label(action, overlay.fullscreen, overlay.paused),
++                    layout.label(
++                        action,
++                        overlay.fullscreen,
++                        overlay.paused,
++                        overlay.input_toggle_allowed,
++                    ),
+                     layout.font_scale(),
+-                    if disconnect { DANGER_TEXT } else { TEXT },
++                    if disconnect {
++                        DANGER_TEXT
++                    } else if input_unavailable {
++                        MUTED
++                    } else {
++                        TEXT
++                    },
+                 );
+             }
+             if let Some(rect) = layout.status() {
+@@ -604,13 +620,21 @@
+                     width,
+                     height,
+                     rect,
+-                    if overlay.paused {
++                    if !overlay.input_toggle_allowed {
++                        "仅查看"
++                    } else if overlay.paused {
+                         "控制已暂停"
+                     } else {
+                         "正在控制"
+                     },
+                     layout.font_scale(),
+-                    if overlay.paused { WARNING } else { SUCCESS },
++                    if !overlay.input_toggle_allowed {
++                        MUTED
++                    } else if overlay.paused {
++                        WARNING
++                    } else {
++                        SUCCESS
++                    },
+                 );
+             }
+             if let (Some(rect), Some((frame_w, frame_h))) = (layout.summary(), overlay.frame_size) {
+@@ -1377,7 +1401,18 @@
+         }
+     }
+ 
++    fn set_input_toggle_allowed(&mut self, allowed: bool, now: Instant) {
++        self.config.input_toggle_allowed = allowed;
++        if !allowed {
++            self.set_input_paused(true, now);
++        }
++        self.request_redraw();
++    }
++
+     fn toggle_input(&mut self, now: Instant) {
++        if !self.config.input_toggle_allowed {
++            return;
++        }
+         self.set_input_paused(!self.input_gate.paused(), now);
+         self.emit(ViewerEvent::ToggleControl);
+     }
+@@ -1753,6 +1788,9 @@
+             }
+             UiCommand::SetInputPaused(paused) => {
+                 self.set_input_paused(paused, Instant::now());
++            }
++            UiCommand::SetInputToggleAllowed(allowed) => {
++                self.set_input_toggle_allowed(allowed, Instant::now());
+             }
+             UiCommand::FramesEnded | UiCommand::Close => {
+                 self.send_closed();
+@@ -2161,7 +2199,7 @@
+     fn recording_app(events: &Rc<RefCell<Vec<ViewerEvent>>>) -> ViewerApp<'static> {
+         let events = Rc::clone(events);
+         ViewerApp::new(
+-            ViewerConfig::default(),
++            ViewerConfig::default().with_input_toggle_allowed(true),
+             EventSink::Callback(Box::new(move |event| {
+                 events.borrow_mut().push(event);
+                 ViewerControl::Continue
+@@ -2195,6 +2233,7 @@
+                 .expect("disconnect index"),
+             fullscreen: false,
+             paused: false,
++            input_toggle_allowed: true,
+             frame_size: None,
+             stats: &stats,
+             scale_factor: 1.0,
+@@ -2247,6 +2286,34 @@
+                 modifiers: app.modifiers,
+             }]
+         );
++    }
++
++    #[test]
++    fn view_only_mode_ignores_toolbar_and_keyboard_control_toggles() {
++        let events = Rc::new(RefCell::new(Vec::new()));
++        let sink_events = Rc::clone(&events);
++        let mut app = ViewerApp::new(
++            ViewerConfig::default().with_input_paused(true),
++            EventSink::Callback(Box::new(move |event| {
++                sink_events.borrow_mut().push(event);
++                ViewerControl::Continue
++            })),
++            Arc::new(FrameMailbox::new()),
++        );
++        let now = Instant::now();
++        assert!(app.input_gate.paused());
++        app.activate_toolbar(ToolbarAction::ToggleInput, now);
++        assert!(app.input_gate.paused());
++        app.modifiers = (1u8 << 0) | (1u8 << 1) | (1u8 << 2);
++        app.on_key(KeyCode::KeyQ, ElementState::Pressed, false);
++        assert!(app.input_gate.paused());
++        assert!(events.borrow().is_empty());
++
++        app.set_input_toggle_allowed(true, now);
++        assert!(app.input_gate.paused());
++        app.activate_toolbar(ToolbarAction::ToggleInput, now);
++        assert!(!app.input_gate.paused());
++        assert_eq!(&*events.borrow(), &[ViewerEvent::ToggleControl]);
+     }
+ 
+     #[test]
+@@ -2632,6 +2699,7 @@
+             toolbar_focus_index: 0,
+             fullscreen: false,
+             paused: false,
++            input_toggle_allowed: true,
+             frame_size: None,
+             stats: &stats,
+             scale_factor: 1.0,
+@@ -2732,6 +2800,7 @@
+                 toolbar_focus_index: 0,
+                 fullscreen: false,
+                 paused: false,
++                input_toggle_allowed: true,
+                 frame_size: None,
+                 stats: &stats,
+                 scale_factor: scale,
+--- a/crates/dfy-ui/src/toolbar.rs
++++ b/crates/dfy-ui/src/toolbar.rs
+@@ -32,13 +32,20 @@
+         Self::Disconnect,
+     ];
+ 
+-    fn label(self, fullscreen: bool, paused: bool, compact: bool) -> &'static str {
++    fn label(
++        self,
++        fullscreen: bool,
++        paused: bool,
++        compact: bool,
++        input_toggle_allowed: bool,
++    ) -> &'static str {
+         match self {
+             Self::Fullscreen if compact => "全屏",
+             Self::Fullscreen if fullscreen => "窗口",
+             Self::Fullscreen => "全屏",
+             Self::Picture if compact => "画质",
+             Self::Picture => "画质设置",
++            Self::ToggleInput if !input_toggle_allowed => "仅查看",
+             Self::ToggleInput if compact => {
+                 if paused {
+                     "继续"
+@@ -86,6 +93,7 @@
+         changed
+     }
+ 
++    #[cfg(test)]
+     pub(crate) fn toggle_paused(&mut self) -> bool {
+         self.paused = !self.paused;
+         self.paused
+@@ -283,7 +291,11 @@
+         }
+ 
+         let controls_end = control_x - gap;
+-        let status_width = text_width("正在控制", font_scale) + 2.0 * BAR_PADDING;
++        let status_text_width = ["仅查看", "控制已暂停", "正在控制"]
++            .into_iter()
++            .map(|label| text_width(label, font_scale))
++            .fold(0.0_f64, f64::max);
++        let status_width = status_text_width + 2.0 * BAR_PADDING;
+         let status_x = controls_end + CONTROL_GAP;
+         let mut summary_x = status_x;
+         let status = if toolbar_visible && status_x + status_width <= BAR_MARGIN + bar_w {
+@@ -421,8 +433,9 @@
+         action: ToolbarAction,
+         fullscreen: bool,
+         paused: bool,
++        input_toggle_allowed: bool,
+     ) -> &'static str {
+-        action.label(fullscreen, paused, self.compact)
++        action.label(fullscreen, paused, self.compact, input_toggle_allowed)
+     }
+ 
+     pub(crate) const fn content(&self) -> Option<Rect> {
+@@ -802,6 +815,33 @@
+     }
+ 
+     #[test]
++    fn view_only_input_label_is_clear_and_fits_compact_and_wide_toolbars() {
++        for layout in [
++            ToolbarLayout::new(640, 360, 1.0, true, false, true),
++            ToolbarLayout::new(1440, 900, 1.0, true, false, true),
++        ] {
++            let rect = layout
++                .control(ToolbarAction::ToggleInput)
++                .expect("input control");
++            assert_eq!(
++                layout.label(ToolbarAction::ToggleInput, false, true, false),
++                "仅查看"
++            );
++            assert!(text_width("仅查看", layout.font_scale()) <= f64::from(rect.width));
++        }
++        let compact = ToolbarLayout::new(640, 360, 1.0, true, false, true);
++        let wide = ToolbarLayout::new(1440, 900, 1.0, true, false, true);
++        assert_eq!(
++            compact.label(ToolbarAction::ToggleInput, false, true, true),
++            "继续"
++        );
++        assert_eq!(
++            wide.label(ToolbarAction::ToggleInput, false, true, true),
++            "继续控制"
++        );
++    }
++
++    #[test]
+     fn picture_action_is_present_in_compact_and_wide_toolbars() {
+         let compact = ToolbarLayout::new(640, 360, 1.0, false, false, true);
+         let wide = ToolbarLayout::new(1440, 900, 1.0, false, false, true);
+@@ -810,8 +850,14 @@
+         assert_eq!(wide.controls.len(), ToolbarAction::ALL.len());
+         assert!(compact.control(ToolbarAction::Picture).is_some());
+         assert!(wide.control(ToolbarAction::Picture).is_some());
+-        assert_eq!(compact.label(ToolbarAction::Picture, false, false), "画质");
+-        assert_eq!(wide.label(ToolbarAction::Picture, false, false), "画质设置");
++        assert_eq!(
++            compact.label(ToolbarAction::Picture, false, false, true),
++            "画质"
++        );
++        assert_eq!(
++            wide.label(ToolbarAction::Picture, false, false, true),
++            "画质设置"
++        );
+ 
+         for layout in [
+             &compact,
+--- a/crates/dfy-cli/src/real.rs
++++ b/crates/dfy-cli/src/real.rs
+@@ -316,8 +316,24 @@
+     local_control_requested && host_control_allowed && capability_present
+ }
+ 
++fn ui_control_toggle_allowed(local_control_requested: bool, host_control_allowed: bool) -> bool {
++    local_control_requested && host_control_allowed
++}
++
+ fn initial_ui_input_enabled(local_control_requested: bool, host_control_allowed: bool) -> bool {
+-    local_control_requested && host_control_allowed
++    ui_control_toggle_allowed(local_control_requested, host_control_allowed)
++}
++
++fn next_ui_input_enabled(
++    current_enabled: bool,
++    local_control_requested: bool,
++    host_control_allowed: bool,
++) -> bool {
++    if ui_control_toggle_allowed(local_control_requested, host_control_allowed) {
++        !current_enabled
++    } else {
++        false
++    }
+ }
+ 
+ /// 启动真实 Agent：监听、握手、采集+编码、推流，直到 Ctrl+C。
+@@ -1544,6 +1560,9 @@
+         None
+     };
+     if let Some(handle) = ui.as_ref() {
++        handle
++            .present
++            .set_input_toggle_allowed(ui_control_toggle_allowed(opts.control, control_allowed));
+         handle.present.update_quality(dfy_ui::QualityControlStatus {
+             configured: None,
+             can_request: quality_control_available,
+@@ -1837,8 +1856,16 @@
+                             break;
+                         }
+                         Some(ViewerEvent::ToggleControl) => {
+-                            if control_allowed {
+-                                ui_send_input = !ui_send_input;
++                            let next = next_ui_input_enabled(
++                                ui_send_input,
++                                opts.control,
++                                control_allowed,
++                            );
++                            if next != ui_send_input {
++                                ui_send_input = next;
++                                if let Some(handle) = ui.as_ref() {
++                                    handle.present.set_input_paused(!ui_send_input);
++                                }
+                                 println!(
+                                     "[view] 远控输入：{}",
+                                     if ui_send_input { "开启" } else { "暂停" }
+@@ -2462,6 +2489,17 @@
+             quality_control_envelope(true, None, None, None, None).expect("valid quality reset"),
+             Some(dfy_proto::Envelope::quality_control(0, 0, 0, 0))
+         );
++    }
++
++    #[test]
++    fn viewer_toggle_needs_local_consent_and_host_grant_for_both_directions() {
++        assert!(!next_ui_input_enabled(false, false, false));
++        assert!(!next_ui_input_enabled(false, false, true));
++        assert!(!next_ui_input_enabled(false, true, false));
++        assert!(next_ui_input_enabled(false, true, true));
++        assert!(!next_ui_input_enabled(true, true, true));
++        assert!(!next_ui_input_enabled(true, false, true));
++        assert!(!next_ui_input_enabled(true, true, false));
+     }
+ 
+     #[test]

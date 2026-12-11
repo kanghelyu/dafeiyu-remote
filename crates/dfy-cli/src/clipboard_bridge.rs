@@ -112,6 +112,11 @@ pub struct AgentHandler {
 impl AgentHandler {
     /// `allow_input` / `allow_clipboard` 为 `false` 时对应功能降级为关闭；
     /// `recv_dir` 为 `Some` 时启用文件接收。
+    ///
+    /// Windows/macOS 的 agent 始终用 [`Self::new_on_monitor`] 把绝对鼠标限制在
+    /// 正在串流的那块屏上（物理屏或虚拟屏），因此这个不限定屏幕的构造在本机
+    /// 构建里只是跨平台保留的入口。
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     pub fn new(allow_input: bool, allow_clipboard: bool, recv_dir: Option<PathBuf>) -> Self {
         Self::build(allow_input, allow_clipboard, recv_dir, None)
     }

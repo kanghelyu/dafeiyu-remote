@@ -245,7 +245,20 @@ cargo run --release -p dfy-cli -- view --addr 127.0.0.1:21116 --password-stdin -
 同一台机器上自测时，窗口里会看到「窗口套窗口」——这是自捕获递归（远端画面本身就包含这个窗口），
 不是渲染缺陷；要看真实效果请用两台机器，或把查看器窗口最小化后看 `--save-first` 落盘的帧。
 
-## 项目状态（2026-11）
+## 本地诊断 MCP（可选）
+
+`dfy mcp serve` 提供一个显式启用、只读的本地诊断端点，只使用进程的标准输入/输出（按行分隔的 JSON-RPC），不会随应用启动、不安装后台服务、不打开网络监听，也不读取路径、机器标识、会话、剪贴板、输入、凭据或配置。
+
+- 协议：仅实现已测试的 `2025-11-25` 生命周期；不支持无状态的新版生命周期。
+- 工具：初始化完成后只提供一个无参数只读工具 `get_diagnostics`，返回产品名、版本、传输方式（`stdio`）和访问级别（`diagnostics_only`）。
+- 边界：这是桌面 CLI 能力，Android 应用没有标准输入/输出入口，不在该能力范围内；独立 QA 助手 `dfy-mcp-qa` 仍只是合成数据自测工具，不是本命令。
+
+详见 [docs/LOCAL-MCP-DIAGNOSTICS.md](docs/LOCAL-MCP-DIAGNOSTICS.md)。
+
+| 编码协商 | ✅ 查看端按码流自动切换 H.264/MJPEG 解码器（修复跨平台「连上但没画面」） |
+| Android 查看端剪贴板 | ✅ vc9 可选开启、仅纯文本、双向同步、1 MiB 上限，模拟器与 Windows/macOS 被控端实测 |
+| macOS 权限自助 | ✅ `dfy permissions [--json|--request]` + 管理器「系统权限」卡片（屏幕录制与辅助功能状态、一键去开启） |
+## 项目状态（2026-12）
 
 | 能力 | 状态 |
 | --- | --- |
@@ -263,13 +276,12 @@ cargo run --release -p dfy-cli -- view --addr 127.0.0.1:21116 --password-stdin -
 | Linux 采集/输入/剪贴板（X11） | 🚧 Xvfb后端测试已执行；跨机与真实桌面应用未验收；Wayland不支持 |
 | 文件传输（主控端 → Agent） | ✅ 实机 3 MiB SHA-256 一致；目录/续传/策略已实现 |
 | Linux无头虚拟显示（隔离Xvfb） | 🚧 创建/多屏/选定端点采集与输入/调整/销毁后端测试通过；Release和真实DEB已验Agent→View及退出清理，活动杀Xvfb后188/188解码、0失败，输入换端点真实重连通过；非OS扩展显示器，网络输入/跨机/长稳未验收 |
-| Windows虚拟显示（IddCx） | 🚧 用户态IOCTL与驱动骨架；驱动像素路径、签名、DXGI接线未完成 |
+| Windows虚拟显示（IddCx） | ✅ 真扩展屏：IddCx 驱动发布独立第二屏（物理屏不变、不镜像），任意查看端可串流；输入限定在该屏内。安装包可携带驱动载荷（`build-installer.sh --vdisplay-dir`）；驱动为测试签名，正式分发需 EV/WHQL |
 | 桌面 Manager 连接与设备保存 | 实现/部分验收：eframe/egui 原生五页；主机地址/会话口令直连、记住口令、一键重连、收藏/重命名/删除已接线；Windows DPAPI、macOS Keychain、Linux secret-tool。Windows 隔离验收通过，macOS/Linux 实机未验，见 E25 |
 | 后台被控端与登录自启动 | 实现/部分验收：`dfy host save/run/start/stop/status/startup`；加密恢复、后台运行、Windows 计划任务/Linux 用户 systemd/macOS LaunchAgent 已接线。Windows 仅验证隔离配置启停，未改真实启动项；登录/异常重启三平台未验 |
 | Windows 锁屏与交互桌面 | 实现/未实测：只读检测，仅 Default 可用；非交互桌面暂停采集/拒绝输入/清理按住状态，恢复请求关键帧。不绕过 UAC/UIPI；无物理锁屏实测 |
-| macOS / Android | 🚧 Android Kotlin/JNI 双角色已编译并有模拟器镜像；macOS 原生双角色代码与模块测试已有记录，TCC 后实屏/输入及两平台独立多屏未完成 |
+| macOS / Android | 🚧 macOS：从图形界面/终端启动的被控端 视频+键鼠+剪贴板 全部实测通过（含 5120×2880），后台登录项因自签名身份拿不到「辅助功能」需 Developer ID；Android：查看端视频/剪贴板实测通过，被控端仅模拟器内验收 |
 | Android 保活与授权 | 实现/未实测：可选开机提醒、WAKE_LOCK、mediaProjection typed foreground service/常驻通知已接入；Android 14+ 类型与 Android 15+ 开机启动限制已考虑。重启/进程死亡必须重新授权；真机/厂商保活未验 |
-| Android 当前 Debug 包 | 构建/单测通过：9 类 40 tests / 0 failures / 0 errors / 0 skipped，lint 0 errors / 28 warnings；APK 15,125,936 字节，SHA-256 `ebf124943c82de0546f9e59dc37095aa2d6cec86e52818ba70fe37ae155e49dd`。最后仅改文案重建，旧哈希 UI 截图不属于本包 |
 | MSRV 1.75 | 未解决：声明仍为 1.75，但 94 个锁定依赖要求更高版本；本机仅 rustc/cargo 1.100，无 1.75 工具链 |
 | Windows 新安装验收 | 进行中：更新前 0.2.0 与旧哈希已留档，新安装结果待补；不代表签名、公证或公开发布 |
 | 原生四端 UI | 实现/部分验收：桌面 eframe/egui Manager + winit/softbuffer Viewer，Android Kotlin/JNI；Flutter 规划已移除。仍有平台交互与真机缺口 |

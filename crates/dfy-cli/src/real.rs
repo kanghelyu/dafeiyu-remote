@@ -6,11 +6,10 @@
 //! 这是 MVP 的「能看见画面」验证路径：`dfy agent`（被控端）与 `dfy view`（主控端）。
 //! 目前只传视频 DATAGRAM + 心跳；输入注入/剪贴板/文件会在此之上继续接。
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
@@ -189,12 +188,16 @@ pub struct ViewOptions {
     pub expect_fingerprint: Option<[u8; 32]>,
     /// 观察多久（秒）。
     pub seconds: u64,
+    /// Manager-only interactive lifetime; standalone runs remain finite.
+    pub until_closed: bool,
     /// 保存第一帧解码结果为裸 BGRA（便于人工核对）。
     pub save_first_frame: Option<PathBuf>,
     /// 是否采集本地鼠标/键盘并发给 Agent（`--control` 开启；Windows/Linux X11）。
     pub control: bool,
     /// 打开图形窗口显示远端画面（`--ui`；Windows/Linux 需要图形环境）。
     pub ui: bool,
+    /// Private Manager close signal carried on a separate inherited handle.
+    pub manager_close: Option<Arc<AtomicBool>>,
     /// UI 窗口启动即全屏（`--fullscreen`，只在 `--ui` 时生效）。
     pub fullscreen: bool,
     /// 是否与 Agent 双向同步剪贴板（`--clipboard` 开启）。
@@ -294,6 +297,48 @@ fn quality_control_envelope(
     )))
 }
 
+fn quality_control_event_envelope(event: ViewerEvent) -> Result<Option<dfy_proto::Envelope>> {
+    match event {
+        ViewerEvent::QualityControlApply(draft) => quality_control_envelope(
+            false,
+            Some(draft.width()),
+            Some(draft.height()),
+            Some(draft.fps()),
+            Some(draft.bitrate_kbps()),
+        ),
+        ViewerEvent::QualityControlReset => quality_control_envelope(true, None, None, None, None),
+        _ => anyhow::bail!("not a quality-control event"),
+    }
+}
+
+fn quality_control_authorized(
+    local_control_requested: bool,
+    host_control_allowed: bool,
+    capability_present: bool,
+) -> bool {
+    local_control_requested && host_control_allowed && capability_present
+}
+
+fn ui_control_toggle_allowed(local_control_requested: bool, host_control_allowed: bool) -> bool {
+    local_control_requested && host_control_allowed
+}
+
+fn initial_ui_input_enabled(local_control_requested: bool, host_control_allowed: bool) -> bool {
+    ui_control_toggle_allowed(local_control_requested, host_control_allowed)
+}
+
+fn next_ui_input_enabled(
+    current_enabled: bool,
+    local_control_requested: bool,
+    host_control_allowed: bool,
+) -> bool {
+    if ui_control_toggle_allowed(local_control_requested, host_control_allowed) {
+        !current_enabled
+    } else {
+        false
+    }
+}
+
 /// 启动真实 Agent：监听、握手、采集+编码、推流，直到 Ctrl+C。
 pub async fn run_agent(opts: AgentOptions) -> Result<()> {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -312,6 +357,20 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
         use dfy_capture::MacCapturer as PlatformCapturer;
         #[cfg(windows)]
         use dfy_capture::WindowsCapturer as PlatformCapturer;
+
+        // Windows: an IddCx monitor is published to DXGI asynchronously after the driver
+        // attaches it, and outputs left behind by a forced exit stay attached.  Remember
+        // which outputs our adapter already owned before this process started, then look
+        // the virtual outputs up by adapter description afterwards: taking over a stale
+        // output must not wait for a "new" one that will never appear.
+        #[cfg(windows)]
+        let virtual_monitors_before: Vec<dfy_capture::MonitorInfo> = if opts.virtual_displays == 0 {
+            Vec::new()
+        } else {
+            PlatformCapturer::virtual_display_monitors().unwrap_or_default()
+        };
+        #[cfg(windows)]
+        let mut windows_virtual_monitor: Option<dfy_capture::MonitorInfo> = None;
 
         let virtual_displays = if opts.virtual_displays == 0 {
             None
@@ -369,10 +428,62 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
         };
         #[cfg(windows)]
         let monitors = {
-            if virtual_displays.is_some() {
-                anyhow::bail!("Windows 虚拟显示尚未接入 DXGI 采集端点；请先安装并验收 IddCx 驱动");
+            let mut enumerated = PlatformCapturer::monitors().context("枚举显示器失败")?;
+            if let Some(displays) = &virtual_displays {
+                // IddCx publishes the monitor asynchronously (a few hundred ms is normal),
+                // and outputs adopted from a previous process are already attached.  Wait
+                // until our adapter owns as many outputs as this lease is responsible for,
+                // then pick the selected one from the geometry: `ids` lists adopted outputs
+                // first and freshly created ones after, and Windows extends a new virtual
+                // desktop to the right of every existing screen, so ordering by x matches.
+                let wanted = displays.ids().len();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut ours = PlatformCapturer::virtual_display_monitors().unwrap_or_default();
+                while ours.len() < wanted {
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "虚拟显示已创建，但 Windows 在 10 秒内没有发布新的 DXGI 输出；请确认 IddCx 驱动已安装且设备状态正常"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    ours = PlatformCapturer::virtual_display_monitors().unwrap_or_default();
+                }
+                ours.sort_by_key(|monitor| (monitor.x, monitor.y, monitor.name.clone()));
+                if let Some(picked) = ours
+                    .get(displays.selected_index())
+                    .or_else(|| ours.first())
+                    .cloned()
+                {
+                    if !virtual_monitors_before
+                        .iter()
+                        .any(|before| before.name == picked.name)
+                    {
+                        tracing::info!(
+                            monitor = %picked.name,
+                            x = picked.x,
+                            y = picked.y,
+                            "虚拟显示已发布为 DXGI 输出"
+                        );
+                    } else {
+                        tracing::info!(
+                            monitor = %picked.name,
+                            reused = displays.reused_count(),
+                            "接管上次遗留的虚拟显示输出（不新建、不叠加）"
+                        );
+                    }
+                    // 顶层枚举是在显示发布之前做的，看不到刚出现的虚拟屏；等我们确认
+                    // 输出已就绪后重新枚举一次，保证下面按 id 能命中这块屏而不是退回物理屏。
+                    enumerated = PlatformCapturer::monitors().context("枚举显示器失败")?;
+                    if let Some(fresh) = enumerated.iter().find(|m| m.name == picked.name) {
+                        windows_virtual_monitor = Some(fresh.clone());
+                        tracing::info!(monitor = %fresh.name, id = fresh.id, "虚拟屏已进入显示器枚举");
+                    } else {
+                        windows_virtual_monitor = Some(picked);
+                    }
+                } else {
+                    tracing::warn!("虚拟显示后端已就绪，但枚举不到对应的 DXGI 输出，退回按编号选择显示器");
+                }
             }
-            PlatformCapturer::monitors().context("枚举显示器失败")?
+            enumerated
         };
         #[cfg(target_os = "macos")]
         let monitors = {
@@ -381,6 +492,11 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
             }
             PlatformCapturer::monitors().context("枚举显示器失败")?
         };
+        #[cfg(windows)]
+        let monitor_index = windows_virtual_monitor
+            .as_ref()
+            .map_or(opts.monitor, |monitor| monitor.id);
+        #[cfg(not(windows))]
         let monitor_index = if capture_endpoint.is_some() {
             0
         } else {
@@ -593,7 +709,21 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
                     live_capture_endpoint.clone().context("虚拟显示端点缺失")?,
                 )
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(windows)]
+            {
+                // 串流的是这块虚拟屏本身，而不是整个虚拟桌面：把绝对鼠标坐标限制在
+                // 虚拟屏的桌面矩形内，避免查看端的点击落到本地物理屏上（虚拟屏是额外
+                // 的一块屏，物理屏必须保持原样且不被远程输入干扰）。
+                let bounds =
+                    dfy_input::MonitorRect::new(monitor.x, monitor.y, monitor.w, monitor.h)?;
+                AgentHandler::new_on_monitor(
+                    opts.allow_input,
+                    opts.allow_clipboard,
+                    opts.recv_dir.clone(),
+                    bounds,
+                )
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 AgentHandler::new(
                     opts.allow_input,
@@ -1208,6 +1338,50 @@ async fn resume_on_path(
     Ok((endpoint, conn, socket, welcome, chan))
 }
 
+fn viewer_deadline(started: Instant, until_closed: bool, seconds: u64) -> Option<Instant> {
+    (!until_closed).then(|| started + Duration::from_secs(seconds.max(1)))
+}
+
+fn manager_close_requested(signal: Option<&Arc<AtomicBool>>) -> bool {
+    signal.is_some_and(|signal| signal.load(Ordering::Acquire))
+}
+
+async fn wait_for_manager_close(signal: Option<&Arc<AtomicBool>>) {
+    loop {
+        if manager_close_requested(signal) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn race_manager_close<T>(
+    signal: Option<&Arc<AtomicBool>>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    if manager_close_requested(signal) {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_manager_close(signal) => None,
+        result = future => Some(result),
+    }
+}
+
+fn close_precreated_viewer(handle: Option<&dfy_ui::ViewerHandle>) {
+    if let Some(handle) = handle {
+        handle.close();
+    }
+}
+
+fn manager_stop_stats() -> ViewStats {
+    ViewStats {
+        end_reason: "manager_close_before_live_session",
+        ..ViewStats::default()
+    }
+}
+
 pub async fn run_view(opts: ViewOptions) -> Result<ViewStats> {
     run_view_with_ui(opts, None).await
 }
@@ -1217,92 +1391,106 @@ pub async fn run_view_with_ui(
     precreated_ui: Option<dfy_ui::ViewerHandle>,
 ) -> Result<ViewStats> {
     let tls = client_tls(opts.expect_fingerprint).context("构造客户端 TLS 失败")?;
-    let mut initial_path = if opts.auto_path {
-        opts.auto_initial_path.unwrap_or(PathKind::Direct)
-    } else if opts.relay.is_some() {
-        PathKind::Relay
-    } else {
-        PathKind::Direct
-    };
-    if opts.auto_path {
-        anyhow::ensure!(
-            opts.relay.is_some(),
-            "--auto-path 需要 --relay 或 --relay-profile 作为备用路径"
-        );
-        anyhow::ensure!(!opts.p2p.is_some(), "--auto-path 暂不支持同时指定 --p2p");
+    let manager_close = opts.manager_close.clone();
+    if manager_close_requested(manager_close.as_ref()) {
+        close_precreated_viewer(precreated_ui.as_ref());
+        return Ok(manager_stop_stats());
     }
-    let (mut endpoint, mut conn, mut relay_socket) = if opts.auto_path {
-        let pair = match open_view_path(&opts, tls.clone(), initial_path).await {
-            Ok(pair) => pair,
-            Err(error) if initial_path == PathKind::Direct && opts.relay.is_some() => {
-                println!("[view] 直连不可用，自动改用中继：{error:#}");
-                initial_path = PathKind::Relay;
-                open_view_path(&opts, tls.clone(), PathKind::Relay).await?
-            }
-            Err(error) => return Err(error),
+    let connection_setup = async {
+        let mut initial_path = if opts.auto_path {
+            opts.auto_initial_path.unwrap_or(PathKind::Direct)
+        } else if opts.relay.is_some() {
+            PathKind::Relay
+        } else {
+            PathKind::Direct
         };
-        if initial_path == PathKind::Relay {
-            if let Some(relay) = opts.relay.as_ref() {
-                println!(
-                    "[view] 已与中继 {} 配对（tag {}）",
-                    relay.addr,
-                    crate::relay_bridge::tag_hex(&relay.tag)
-                );
-            }
+        if opts.auto_path {
+            anyhow::ensure!(
+                opts.relay.is_some(),
+                "--auto-path 需要 --relay 或 --relay-profile 作为备用路径"
+            );
+            anyhow::ensure!(!opts.p2p.is_some(), "--auto-path 暂不支持同时指定 --p2p");
         }
-        pair
-    } else if let (Some(relay), Some(p2p)) = (opts.relay.as_ref(), opts.p2p.as_ref()) {
-        match crate::p2p_bridge::prepare("view", p2p).await {
-            Ok(handoff) => {
-                println!(
-                    "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
-                    handoff.local_port,
-                    handoff.candidates.len(),
-                    handoff.nat_hint
-                );
-                initial_path = PathKind::Direct;
-                let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
-                    .await
-                    .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
-                (pair.0, pair.1, None)
+        let (endpoint, conn, relay_socket) = if opts.auto_path {
+            let pair = match open_view_path(&opts, tls.clone(), initial_path).await {
+                Ok(pair) => pair,
+                Err(error) if initial_path == PathKind::Direct && opts.relay.is_some() => {
+                    println!("[view] 直连不可用，自动改用中继：{error:#}");
+                    initial_path = PathKind::Relay;
+                    open_view_path(&opts, tls.clone(), PathKind::Relay).await?
+                }
+                Err(error) => return Err(error),
+            };
+            if initial_path == PathKind::Relay {
+                if let Some(relay) = opts.relay.as_ref() {
+                    println!(
+                        "[view] 已与中继 {} 配对（tag {}）",
+                        relay.addr,
+                        crate::relay_bridge::tag_hex(&relay.tag)
+                    );
+                }
             }
-            Err(error) => {
-                println!("[view] 直连穿透不可用，自动回退中继：{error:#}");
-                initial_path = PathKind::Relay;
-                let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
-                println!(
-                    "[view] 已与中继 {} 配对（tag {}）",
-                    relay.addr,
-                    crate::relay_bridge::tag_hex(&relay.tag)
-                );
-                pair
+            pair
+        } else if let (Some(relay), Some(p2p)) = (opts.relay.as_ref(), opts.p2p.as_ref()) {
+            match crate::p2p_bridge::prepare("view", p2p).await {
+                Ok(handoff) => {
+                    println!(
+                        "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
+                        handoff.local_port,
+                        handoff.candidates.len(),
+                        handoff.nat_hint
+                    );
+                    initial_path = PathKind::Direct;
+                    let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
+                        .await
+                        .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
+                    (pair.0, pair.1, None)
+                }
+                Err(error) => {
+                    println!("[view] 直连穿透不可用，自动回退中继：{error:#}");
+                    initial_path = PathKind::Relay;
+                    let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
+                    println!(
+                        "[view] 已与中继 {} 配对（tag {}）",
+                        relay.addr,
+                        crate::relay_bridge::tag_hex(&relay.tag)
+                    );
+                    pair
+                }
             }
-        }
-    } else if let Some(relay) = opts.relay.as_ref() {
-        let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
-        println!(
-            "[view] 已与中继 {} 配对（tag {}）",
-            relay.addr,
-            crate::relay_bridge::tag_hex(&relay.tag)
-        );
-        pair
-    } else if let Some(p2p) = opts.p2p.as_ref() {
-        let handoff = crate::p2p_bridge::prepare("view", p2p)
-            .await
-            .context("P2P 打洞失败")?;
-        println!(
-            "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
-            handoff.local_port,
-            handoff.candidates.len(),
-            handoff.nat_hint
-        );
-        let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
-            .await
-            .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
-        (pair.0, pair.1, None)
-    } else {
-        open_view_path(&opts, tls.clone(), PathKind::Direct).await?
+        } else if let Some(relay) = opts.relay.as_ref() {
+            let pair = open_view_path(&opts, tls.clone(), PathKind::Relay).await?;
+            println!(
+                "[view] 已与中继 {} 配对（tag {}）",
+                relay.addr,
+                crate::relay_bridge::tag_hex(&relay.tag)
+            );
+            pair
+        } else if let Some(p2p) = opts.p2p.as_ref() {
+            let handoff = crate::p2p_bridge::prepare("view", p2p)
+                .await
+                .context("P2P 打洞失败")?;
+            println!(
+                "[view] P2P 就绪：本地端口 {}，候选 {} 个，NAT {:?}",
+                handoff.local_port,
+                handoff.candidates.len(),
+                handoff.nat_hint
+            );
+            let pair = connect_on_socket(handoff.socket, tls.clone(), handoff.peer)
+                .await
+                .with_context(|| format!("经 P2P 对端 {} 连接失败", handoff.peer))?;
+            (pair.0, pair.1, None)
+        } else {
+            open_view_path(&opts, tls.clone(), PathKind::Direct).await?
+        };
+        Ok((initial_path, endpoint, conn, relay_socket))
     };
+    let Some(connection_setup) = race_manager_close(manager_close.as_ref(), connection_setup).await
+    else {
+        close_precreated_viewer(precreated_ui.as_ref());
+        return Ok(manager_stop_stats());
+    };
+    let (initial_path, mut endpoint, mut conn, mut relay_socket) = connection_setup?;
     println!(
         "[view] 已连接 {}",
         if initial_path == PathKind::Relay {
@@ -1317,14 +1505,24 @@ pub async fn run_view_with_ui(
 
     let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
     let device_public_key = signing_key.verifying_key().to_bytes();
-    let (welcome, chan) = client_handshake(
-        &conn,
-        opts.password.expose(),
-        "dfy-view",
-        device_public_key.to_vec(),
-    )
-    .await
-    .context("握手失败")?;
+    let handshake = async {
+        client_handshake(
+            &conn,
+            opts.password.expose(),
+            "dfy-view",
+            device_public_key.to_vec(),
+        )
+        .await
+        .context("????")
+    };
+    let Some(handshake) = race_manager_close(manager_close.as_ref(), handshake).await else {
+        conn.close(0u32.into(), b"manager close before live session");
+        endpoint.close(0u32.into(), b"manager close before live session");
+        drop(relay_socket);
+        close_precreated_viewer(precreated_ui.as_ref());
+        return Ok(manager_stop_stats());
+    };
+    let (welcome, chan) = handshake?;
     let mut session_welcome = welcome.clone();
     let permissions = welcome.permission_bitmap;
     anyhow::ensure!(
@@ -1359,6 +1557,19 @@ pub async fn run_view_with_ui(
     } = ClientSession::new(conn.clone(), welcome, chan);
     conn = session_conn;
     let mut tx = tx;
+    const QUALITY_CONTROL_COOLDOWN: Duration = Duration::from_secs(1);
+    // Viewer-side gate only: authenticated control permission + current-session capability.
+    // Server lease/clamp remains authoritative and is not exposed to the viewer.
+    let quality_control_available = quality_control_authorized(
+        opts.control,
+        control_allowed,
+        session_welcome
+            .capability
+            .iter()
+            .any(|capability| capability == CAPABILITY_QUALITY_CONTROL),
+    );
+    let mut next_quality_control_at = Instant::now();
+    let mut valid_quality_config_seen = false;
     let quality_control = opts.quality_control()?;
     if let Some(request) = quality_control {
         anyhow::ensure!(
@@ -1366,21 +1577,20 @@ pub async fn run_view_with_ui(
             "Agent 未授予控制权限，拒绝发送画质控制请求"
         );
         anyhow::ensure!(
-            session_welcome
-                .capability
-                .iter()
-                .any(|capability| capability == CAPABILITY_QUALITY_CONTROL),
+            quality_control_available,
             "Agent 未声明 {} 能力，拒绝发送画质控制请求",
             CAPABILITY_QUALITY_CONTROL
         );
         tx.send_ctrl(&request)
             .await
             .context("发送画质控制请求失败")?;
+        next_quality_control_at = Instant::now() + QUALITY_CONTROL_COOLDOWN;
         println!("[view] 已发送画质控制请求");
     }
     let mut hb = heartbeat;
     let mut rx = rx;
-    let mut decoder = MftDecoderAdapter::with_codec(opts.codec, true)
+    let mut decoder_codec = opts.codec;
+    let mut decoder = MftDecoderAdapter::with_codec(decoder_codec, true)
         .with_context(|| format!("创建 {} 解码器失败", opts.codec))?;
     let mut assembler = FrameAssembler::new();
     let mut feedback = StreamFeedbackWindow::new(std::time::Instant::now());
@@ -1421,7 +1631,7 @@ pub async fn run_view_with_ui(
     let mut last_ui_lost = conn.stats().path.lost_packets;
     let mut last_ui_sent = conn.stats().path.sent_packets;
     let mut next_ui_stats = Instant::now() + Duration::from_millis(500);
-    let deadline = Instant::now() + Duration::from_secs(opts.seconds.max(1));
+    let deadline = viewer_deadline(Instant::now(), opts.until_closed, opts.seconds);
     let mut saved = false;
     let mut next_ping = Instant::now();
 
@@ -1489,7 +1699,8 @@ pub async fn run_view_with_ui(
     } else if opts.ui {
         let config = ViewerConfig::new("大肥鱼远程")
             .with_stats(true)
-            .with_fullscreen(opts.fullscreen);
+            .with_fullscreen(opts.fullscreen)
+            .with_input_paused(true);
         match spawn_viewer(config) {
             Ok(handle) => {
                 println!(
@@ -1505,8 +1716,20 @@ pub async fn run_view_with_ui(
     } else {
         None
     };
+    if let Some(handle) = ui.as_ref() {
+        handle
+            .present
+            .set_input_toggle_allowed(ui_control_toggle_allowed(opts.control, control_allowed));
+        handle.present.update_quality(dfy_ui::QualityControlStatus {
+            configured: None,
+            can_request: quality_control_available,
+        });
+    }
     // UI 窗口自己产生键盘/鼠标事件，因此 --ui 时不再装本地低级钩子。
-    let mut ui_send_input = control_allowed;
+    let mut ui_send_input = initial_ui_input_enabled(opts.control, control_allowed);
+    if let Some(handle) = ui.as_ref() {
+        handle.present.set_input_paused(!ui_send_input);
+    }
 
     // 控制输入采集（Windows 低级钩子 / Linux X11 XInput2）；不可用时降级为「只收视频」。
     let mut capture = if opts.control && control_allowed && ui.is_none() {
@@ -1529,12 +1752,22 @@ pub async fn run_view_with_ui(
         );
     }
 
+    let mut manager_close_dispatched = false;
     loop {
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             stats.end_reason = "duration";
             break;
         }
         tokio::select! {
+                _ = wait_for_manager_close(manager_close.as_ref()), if !manager_close_dispatched => {
+                    manager_close_dispatched = true;
+                    stats.end_reason = "manager_close";
+                    if let Some(handle) = ui.as_ref() {
+                        handle.close();
+                    } else {
+                        break;
+                    }
+                }
                 frame = rx.recv_ctrl() => {
                     match frame {
                         Ok(Some(env)) => match &env.body {
@@ -1547,13 +1780,35 @@ pub async fn run_view_with_ui(
                                 hb.on_frame(&env);
                             }
                             Some(envelope::Body::VideoConfig(config)) => {
+                                valid_quality_config_seen |= matches!(quality_control_envelope(
+                                    false, Some(config.width), Some(config.height),
+                                    Some(config.fps), Some(config.bitrate_kbps)
+                                ), Ok(Some(_)));
                                 println!(
                                     "[view] Agent 应用视频质量：{}x{} {}fps {}kbps",
                                     config.width, config.height, config.fps, config.bitrate_kbps
                                 );
+                                // Configured state only; no ack is defined by this protocol.
+                                if let Some(handle) = ui.as_ref() {
+                                    handle.present.update_quality(dfy_ui::QualityControlStatus {
+                                        configured: Some(dfy_ui::VideoConfigSnapshot::new(
+                                            config.width,
+                                            config.height,
+                                            config.fps,
+                                            config.bitrate_kbps,
+                                        )),
+                                        can_request: quality_control_available,
+                                    });
+                                }
                             }
                             Some(envelope::Body::Bye(_)) => {
                                 stats.end_reason = "agent_bye";
+                                if let Some(handle) = ui.as_ref() {
+                                    handle.present.update_quality(dfy_ui::QualityControlStatus {
+                                        configured: None,
+                                        can_request: false,
+                                    });
+                                }
                                 break;
                             }
                             _ => {
@@ -1613,6 +1868,26 @@ pub async fn run_view_with_ui(
                                             stats.last_frame_seq = u64::from(frame.seq);
                                             last_frame_at = Instant::now();
                                             feedback.note_assembled();
+                                            // 跨平台默认编码不一致（Windows/macOS 默认 H.264，其它平台默认
+                                            // MJPEG），但码流自带可判别的魔数。这里按首帧自动纠正解码器，
+                                            // 避免「收到帧却解码 0 帧」这种静默失败。
+                                            if let Some(sniffed) = sniff_stream_codec(&frame.data) {
+                                                if sniffed != decoder_codec {
+                                                    match MftDecoderAdapter::with_codec(sniffed, true) {
+                                                        Ok(next) => {
+                                                            println!(
+                                                                "[view] 检测到 {} 码流（本机 --codec 首选 {}），已自动切换解码器",
+                                                                sniffed, decoder_codec
+                                                            );
+                                                            decoder = next;
+                                                            decoder_codec = sniffed;
+                                                        }
+                                                        Err(err) => {
+                                                            warn!(error = %err, "自动切换解码器失败，沿用当前解码器");
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             let decode_started = std::time::Instant::now();
                                             match decoder.decode(&frame.data, frame.ts_us as u64) {
                                                 Ok(Some(decoded)) => {
@@ -1746,13 +2021,38 @@ pub async fn run_view_with_ui(
                                 }
                             }
                         }
+                        Some(event @ (ViewerEvent::QualityControlApply(_) | ViewerEvent::QualityControlReset)) => {
+                            if !quality_control_available || !valid_quality_config_seen || Instant::now() < next_quality_control_at {
+                                if let Some(handle) = ui.as_ref() { handle.present.quality_send_failed(); }
+                                continue;
+                            }
+                            let request = quality_control_event_envelope(event);
+                            let Ok(Some(request)) = request else {
+                                if let Some(handle) = ui.as_ref() { handle.present.quality_send_failed(); }
+                                continue;
+                            };
+                            let sent = tx.send_ctrl(&request).await.is_ok();
+                            next_quality_control_at = Instant::now() + QUALITY_CONTROL_COOLDOWN;
+                            if let Some(handle) = ui.as_ref() {
+                                if sent { handle.present.quality_sent_unconfirmed(); }
+                                else { handle.present.quality_send_failed(); }
+                            }
+                        }
                         Some(ViewerEvent::Closed) => {
-                            stats.end_reason = "ui_closed";
+                            stats.end_reason = if manager_close_dispatched { "manager_close" } else { "ui_closed" };
                             break;
                         }
                         Some(ViewerEvent::ToggleControl) => {
-                            if control_allowed {
-                                ui_send_input = !ui_send_input;
+                            let next = next_ui_input_enabled(
+                                ui_send_input,
+                                opts.control,
+                                control_allowed,
+                            );
+                            if next != ui_send_input {
+                                ui_send_input = next;
+                                if let Some(handle) = ui.as_ref() {
+                                    handle.present.set_input_paused(!ui_send_input);
+                                }
                                 println!(
                                     "[view] 远控输入：{}",
                                     if ui_send_input { "开启" } else { "暂停" }
@@ -1761,7 +2061,7 @@ pub async fn run_view_with_ui(
                         }
                         Some(ViewerEvent::ToggleFullscreen) => {}
                         None => {
-                            stats.end_reason = "ui_closed";
+                            stats.end_reason = if manager_close_dispatched { "manager_close" } else { "ui_closed" };
                             break;
                         }
                     }
@@ -2115,6 +2415,14 @@ pub async fn run_view_with_ui(
         .send_ctrl(&dfy_proto::Envelope::bye(dfy_proto::BYE_NORMAL))
         .await;
     let _ = tx.finish();
+    // 先等对端确认收到 Bye（以及它前面的 control 数据），再关闭连接；否则
+    // CONNECTION_CLOSE 会丢弃还没被确认的流数据，被控端只会记成 ctrl_closed。
+    if tokio::time::timeout(Duration::from_millis(800), tx.finished_by_peer())
+        .await
+        .is_err()
+    {
+        debug!("等待对端确认 Bye 超时，继续关闭连接");
+    }
     conn.close(0u32.into(), b"view done");
     if let Some(handle) = ui.take() {
         handle.close();
@@ -2145,7 +2453,12 @@ pub async fn run_view_with_ui(
             stats.audio_depth
         );
     }
-    println!(
+    if stats.frames > 0 && stats.decoded == 0 {
+        println!(
+            "[view] 警告：收到 {} 帧但没有解出画面；若被控端是 Linux（默认 MJPEG），请加 --codec mjpeg 重试",
+            stats.frames
+        );
+    }    println!(
         "[view] RTT = {:?} ms，结束原因 = {}，质量反馈窗口 = {}，收尾解码 = {}",
         stats.rtt_ms, stats.end_reason, stats.feedback_windows_sent, stats.drained_frames
     );
@@ -2325,6 +2638,20 @@ pub(crate) fn frame_point_to_move(
     })
 }
 
+/// 从合帧数据里识别码流类型：JPEG（MJPEG）以 SOI 开头，H.264 以 Annex-B 起始码开头。
+///
+/// 跨平台默认编码不同（Windows/macOS 默认 H.264，其它平台默认 MJPEG），查看端按本机默认创建解码器后
+/// 可能与被控端码流不一致，表现为「收到帧但解码 0 帧」。首帧可判别时据此自动纠正解码器。
+fn sniff_stream_codec(data: &[u8]) -> Option<dfy_codec::Codec> {
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return Some(dfy_codec::Codec::Mjpeg);
+    }
+    let annex_b = data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]);
+    if annex_b {
+        return Some(dfy_codec::Codec::H264);
+    }
+    None
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2376,6 +2703,88 @@ mod tests {
             quality_control_envelope(true, None, None, None, None).expect("valid quality reset"),
             Some(dfy_proto::Envelope::quality_control(0, 0, 0, 0))
         );
+    }
+
+    #[test]
+    fn viewer_toggle_needs_local_consent_and_host_grant_for_both_directions() {
+        assert!(!next_ui_input_enabled(false, false, false));
+        assert!(!next_ui_input_enabled(false, false, true));
+        assert!(!next_ui_input_enabled(false, true, false));
+        assert!(next_ui_input_enabled(false, true, true));
+        assert!(!next_ui_input_enabled(true, true, true));
+        assert!(!next_ui_input_enabled(true, false, true));
+        assert!(!next_ui_input_enabled(true, true, false));
+    }
+
+    #[tokio::test]
+    async fn manager_close_cancels_pending_setup_before_live_session() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let notify = Arc::clone(&signal);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            notify.store(true, Ordering::Release);
+        });
+        let pending = std::future::pending::<Result<()>>();
+        let result = race_manager_close(Some(&signal), pending).await;
+        assert!(result.is_none());
+        assert_eq!(
+            manager_stop_stats().end_reason,
+            "manager_close_before_live_session"
+        );
+    }
+
+    #[test]
+    fn standalone_viewer_stays_finite_and_manager_viewer_waits_for_close() {
+        let started = Instant::now();
+        assert_eq!(
+            viewer_deadline(started, false, 10),
+            Some(started + Duration::from_secs(10))
+        );
+        assert_eq!(viewer_deadline(started, true, 10), None);
+        assert_eq!(
+            viewer_deadline(started, false, 0),
+            Some(started + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn manager_close_does_not_grant_input_control() {
+        assert!(!initial_ui_input_enabled(false, true));
+        assert!(!initial_ui_input_enabled(false, false));
+    }
+
+    #[test]
+    fn initial_ui_input_requires_explicit_request_and_host_grant() {
+        assert!(!initial_ui_input_enabled(false, false));
+        assert!(!initial_ui_input_enabled(false, true));
+        assert!(!initial_ui_input_enabled(true, false));
+        assert!(initial_ui_input_enabled(true, true));
+    }
+
+    #[test]
+    fn view_only_or_missing_host_authority_disables_quality_controls() {
+        assert!(!quality_control_authorized(false, true, true));
+        assert!(!quality_control_authorized(true, false, true));
+        assert!(!quality_control_authorized(true, true, false));
+        assert!(quality_control_authorized(true, true, true));
+    }
+
+    #[test]
+    fn shipped_viewer_quality_events_map_custom_apply_and_reset() {
+        let apply = ViewerEvent::QualityControlApply(
+            dfy_ui::QualityControlRequest::apply(30, 15_000, 1920, 1080)
+                .expect("synthetic complete custom settings"),
+        );
+        assert_eq!(
+            quality_control_event_envelope(apply).expect("Apply envelope"),
+            Some(dfy_proto::Envelope::quality_control(1920, 1080, 30, 15_000))
+        );
+        assert_eq!(
+            quality_control_event_envelope(ViewerEvent::QualityControlReset)
+                .expect("Reset envelope"),
+            Some(dfy_proto::Envelope::quality_control(0, 0, 0, 0))
+        );
+        assert!(quality_control_event_envelope(ViewerEvent::Closed).is_err());
     }
 
     #[test]

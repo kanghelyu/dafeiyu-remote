@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0 */
+/* Copyright (c) 2025 Dafeiyu Remote Project */
+
+/*
+ * driver.tmh.stub - fallback for the WPP-generated driver.tmh.
+ *
+ * build-cl.bat copies this file to out\x64\wpp\driver.tmh when WPP preprocessing is not
+ * requested, so the driver compiles and links without the WDK WPP tool chain.  Every
+ * trace macro becomes a no-op: no provider, no ETW events, zero frame-path cost.
+ * The real driver.tmh (WPP output) is build output and is never committed; run
+ * `build-cl.bat debug wpp` (tracewpp.exe) when tracing is actually needed.
+ */
+
+#pragma once
+
+#define WPP_INIT_TRACING(...) ((void)0)
+#define WPP_CLEANUP(...) ((void)0)
+#define WPP_MAIN_CLEANUP(...) ((void)0)
+#define TraceEvents(level, flags, ...) ((void)0)
+#define DoTraceMessage(...) ((void)0)
