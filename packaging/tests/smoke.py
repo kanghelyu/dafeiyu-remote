@@ -54,14 +54,18 @@ def check_workflow() -> None:
     assert "push" in workflow["on"] and "workflow_dispatch" in workflow["on"]
     jobs = workflow["jobs"]
     assert {"build", "windows-installer", "linux-packages", "macos-installers", "android", "publish"} <= jobs.keys()
-    assert set(jobs["publish"]["needs"]) == {"build", "windows-installer", "linux-packages", "macos-installers", "android"}
+    # 发布不阻塞于可选产物：macOS 安装包只由 signing secrets 决定，runner 分配失败时
+    # 不应连累四端发布；Android 打包依赖外网 Maven 仓库，同样不进 needs。
+    assert set(jobs["publish"]["needs"]) == {"build", "windows-installer", "linux-packages"}
     targets = {item["target"] for item in jobs["build"]["strategy"]["matrix"]["include"]}
     assert targets == {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-apple-darwin", "aarch64-apple-darwin"}
     text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     assert "dfy-relay-linux-${arch}.tar.gz" in (ROOT / "deploy/install-relay.sh").read_text(encoding="utf-8")
     assert "|| true" not in text
     assert "files: release-assets/*" in text and "body_path: release-notes.md" in text
-    assert '[ "$count" -eq 10 ]' in text
+    # 资产按架构成对出现（deb/rpm/PKG/DMG），阶段化步骤不再假设固定件数。
+    assert '[ "$count" -ge 1 ]' in text
+    assert "macos-installers" not in jobs["publish"]["needs"]
     assert "ANDROID_KEYSTORE_BASE64" in text and "MAC_SIGNING_IDENTITY" in text
     assert workflow["permissions"]["contents"] == "read"
     assert jobs["publish"]["permissions"]["contents"] == "write"
