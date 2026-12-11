@@ -476,26 +476,45 @@ fn main() -> Result<()> {
         };
     }
 
-    // Windows 的默认主线程栈只有 1 MiB；`selftest`/`demo-*` 会在同一个 future 里再放下
-    // 一整套进程内 Agent + Client（QUIC 端点、编解码器、采集器），release + 内联后
-    // 栈帧远超 1 MiB，MSVC 构建在 CI 上会以 STATUS_STACK_OVERFLOW (0xC00000FD) 退出。
-    // 把命令行主体放到大栈线程上执行，避免平台默认栈大小决定成败。
-    const COMMAND_STACK_BYTES: usize = 16 * 1024 * 1024;
-    let dispatcher = std::thread::Builder::new()
-        .name("dfy-command".to_owned())
-        .stack_size(COMMAND_STACK_BYTES)
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("创建 Tokio 运行时失败")?;
-            runtime.block_on(run_command(cli.command, manager_close_signal))
-        })
-        .context("创建命令行工作线程失败")?;
-    match dispatcher.join() {
-        Ok(result) => result,
-        Err(_) => anyhow::bail!("命令行工作线程异常终止"),
+    // Windows 的默认主线程栈只有 1 MiB，而 `selftest`/`demo-*` 会在同一个 future 里再放下
+    // 一整套进程内 Agent + Client（QUIC 端点、编解码器、采集器）。CI 的 release + 内联构建会把它们
+    // 展开到主线程栈上，以 STATUS_STACK_OVERFLOW (0xC00000FD) 退出。因此不只把它放到自定义大
+    // 栈线程，还要在进入命令主体之前先在当前线程建好 Tokio 运行时：
+    // tokio 的 multi-thread `block_on` 不会把 `park()` 作业全部推到工作线程，
+    // 一些大结构仍会在调用者线程上展开。
+    fn run_on_large_stack<R: Send + 'static>(
+        label: &str,
+        body: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R> {
+        const COMMAND_STACK_BYTES: usize = 64 * 1024 * 1024;
+        let dispatcher = std::thread::Builder::new()
+            .name(format!("dfy-{label}"))
+            .stack_size(COMMAND_STACK_BYTES)
+            .spawn(body)
+            .context("创建命令行工作线程失败")?;
+        match dispatcher.join() {
+            Ok(result) => Ok(result),
+            Err(_) => anyhow::bail!("命令行工作线程异常终止"),
+        }
     }
+
+    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        let result = run_on_large_stack("command", move || {
+            runtime.block_on(run_command(cli.command, manager_close_signal))
+        })?;
+        return result;
+    }
+
+    run_on_large_stack("command", move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("创建 Tokio 运行时失败")?;
+        runtime.block_on(run_command(cli.command, manager_close_signal))
+    })?
 }
 
 async fn build_view_options(
