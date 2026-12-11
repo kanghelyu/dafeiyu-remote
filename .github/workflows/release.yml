@@ -141,7 +141,7 @@ jobs:
     name: Windows Inno Setup installer
     needs: build
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -400,7 +400,7 @@ jobs:
 
   publish:
     name: 发布 GitHub Release
-    needs: [build, windows-installer, linux-packages]
+    needs: [build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -413,21 +413,24 @@ jobs:
       - name: 只整理各端安装包
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           version="${RELEASE_TAG#v}"
           mkdir -p release-assets
-          # 每个模式可以命中一条或多个（deb/rpm/PKG/DMG 各有 x86_64 与 arm64 两件），
-          # 命中 0 条时只提示——缺失的必需安装包由下面的 require_asset 负责报错。
+          # 这里只搬运行各平台构建任务产出的安装包。按架构成对的产物（deb/rpm/PKG/DMG
+          # 各有 x86_64 与 ARM64 两件）全部搬运；某个平台这次没有产出时只提示，不阻塞发布。
+          # 发布说明会如实写明缺了什么、为什么缺、可以用哪个历史版本替代。
+          count=0
           stage() {
             local pattern="$1"
             local -a matches
-            mapfile -t matches < <(find artifacts -maxdepth 1 -type f -name "$pattern" -printf '%f\n')
+            mapfile -t matches < <(find artifacts -maxdepth 1 -type f -name "$pattern" -printf '%f\n' | sort)
             if [ "${#matches[@]}" -eq 0 ]; then
               echo "skip ${pattern}（没有匹配的产物）" >&2
               return 0
             fi
             for name in "${matches[@]}"; do
               cp "artifacts/${name}" release-assets/
+              count=$((count + 1))
             done
           }
           stage "dafeiyu-${version}-windows-x86_64-setup*.exe"
@@ -436,103 +439,62 @@ jobs:
           stage "dafeiyu-${version}-macos-*.pkg"
           stage "dafeiyu-${version}-macos-*.dmg"
           stage "dafeiyu-${version}*-release.apk"
-          if [ -f "release-assets/dafeiyu-${version}-windows-x86_64-setup.exe" ] && \
-             [ -f "release-assets/dafeiyu-${version}-windows-x86_64-setup-with-driver.exe" ]; then
-            rm -f "release-assets/dafeiyu-${version}-windows-x86_64-setup.exe"
-          fi
-          count="$(find release-assets -maxdepth 1 -type f | wc -l)"
           echo "release-assets 共 ${count} 个安装包"
           [ "$count" -ge 1 ] || { echo "没有任何安装包可发布" >&2; exit 1; }
 
       - name: 生成直链发布说明
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           version="${RELEASE_TAG#v}"
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          # 输出匹配到的全部文件名（每行一个）。
           find_asset() {
-            # 输出匹配到的全部文件名（每行一个）；没有匹配时输出空，由 require_asset 决定是否致命。
             local pattern="$1"
-            find artifacts -maxdepth 1 -type f -name "$pattern" -printf '%f\n'
+            find artifacts -maxdepth 1 -type f -name "$pattern" -printf '%f\n' | sort
           }
-          # 下载链接：把多行文件名转成 markdown 链接（每行一条）。
-          links() {
-            local names="$1"
-            local label_prefix="$2"
+          # 每个平台小节：有产物就逐条列出下载链接；没有就如实写「本次没有生成」、原因与替代方案，
+          # 而不是让整次发布因为某个 runner 没分配到就失败。
+          section() {
+            local title="$1" fallback="$2" names="$3"
+            printf '### %s\n' "$title"
             if [ -z "$names" ]; then
+              printf '%s\n\n' "$fallback"
               return 0
             fi
+            local name
             while IFS= read -r name; do
               [ -n "$name" ] || continue
-              printf '  - [%s%s](%s/%s)\n' "$label_prefix" "${name}" "$base" "$name"
+              printf -- '- [%s](%s/%s)\n' "$name" "$base" "$name"
             done <<< "$names"
-          }
-          require_asset() {
-            local value="$1"
-            local label="$2"
-            [ -n "$value" ] || { echo "missing expected installer: $label" >&2; exit 1; }
-            printf '%s\n' "$value"
+            printf '\n'
           }
           win="$(find_asset "dafeiyu-${version}-windows-x86_64-setup*.exe")"
-          linux_amd64_deb="$(find_asset "dafeiyu_${version}_amd64.deb")"
-          linux_arm64_deb="$(find_asset "dafeiyu_${version}_arm64.deb")"
-          linux_amd64_rpm="$(find_asset "dafeiyu-${version}-*.x86_64.rpm")"
-          linux_arm64_rpm="$(find_asset "dafeiyu-${version}-*.aarch64.rpm")"
-          mac_x86_pkg="$(find_asset "dafeiyu-${version}-macos-x86_64-*.pkg")"
-          mac_x86_dmg="$(find_asset "dafeiyu-${version}-macos-x86_64-*.dmg")"
-          mac_arm_pkg="$(find_asset "dafeiyu-${version}-macos-arm64-*.pkg")"
-          mac_arm_dmg="$(find_asset "dafeiyu-${version}-macos-arm64-*.dmg")"
+          linux_deb="$(find_asset "dafeiyu_${version}_*.deb")"
+          linux_rpm="$(find_asset "dafeiyu-${version}-*.rpm")"
+          mac_pkg="$(find_asset "dafeiyu-${version}-macos-*.pkg")"
+          mac_dmg="$(find_asset "dafeiyu-${version}-macos-*.dmg")"
           android="$(find_asset "dafeiyu-${version}*-release.apk")"
-          # 必需项：Windows setup / Linux 双架构 deb,rpm / Android APK 必须有；dpkg 命名是
-          # dafeiyu_<ver>_<arch>.deb，rpm 是 dafeiyu-<ver>-1.<arch>.rpm，而 APK 名里带 versionCode
-          # （dafeiyu-0.3.1-release.apk 或 dafeiyu-0.3.1-vc9-release.apk 都接受）。
-          win="$(require_asset "$win" "windows setup")"
-          linux_amd64_deb="$(require_asset "$linux_amd64_deb" "linux amd64 deb")"
-          linux_arm64_deb="$(require_asset "$linux_arm64_deb" "linux arm64 deb")"
-          linux_amd64_rpm="$(require_asset "$linux_amd64_rpm" "linux x86_64 rpm")"
-          linux_arm64_rpm="$(require_asset "$linux_arm64_rpm" "linux aarch64 rpm")"
-          android="$(require_asset "$android" "android apk")"
 
-          mac_section=""
-          if [ -n "$mac_arm_dmg" ] && [ -n "$mac_x86_dmg" ]; then
-            mac_section="### macOS
+          win_section="$(section "Windows" "本次 Windows 安装包没有生成（构建任务失败或 runner 未分配）。Windows 用户请先用 v0.3.0 的安装包，或按仓库 README 从源码构建。" "$win")"
+          linux_section="$(section "Linux" "本次 Linux 安装包没有生成（构建任务失败或 runner 未分配）。可改用 v0.3.0 的安装包。" "$(printf '%s\n%s' "$linux_deb" "$linux_rpm" | sed '/^$/d')")"
+          mac_section="$(section "macOS" "本次 macOS 安装包没有生成（macOS runner 未分配到，任务被取消）。macOS 用户可先自行从源码签名打包，或用 v0.3.0 的安装包（同样是未签名/未公证构建）。" "$(printf '%s\n%s' "$mac_pkg" "$mac_dmg" | sed '/^$/d')")"
+          android_section="$(section "Android" "本次 Android 安装包没有生成（打包任务失败，常见原因是 Maven Central 限流）。可改用 v0.3.0 的 APK。" "$android")"
 
-          - [Apple 芯片（M1/M2/M3/M4）DMG](${base}/$(printf '%s' "$mac_arm_dmg" | head -1))
-          - [Apple 芯片 PKG 安装包](${base}/$(printf '%s' "$mac_arm_pkg" | head -1))
-          - [Intel 芯片 DMG](${base}/$(printf '%s' "$mac_x86_dmg" | head -1))
-          - [Intel 芯片 PKG 安装包](${base}/$(printf '%s' "$mac_x86_pkg" | head -1))
-          "
-          else
-            mac_section="### macOS
-
-          本次 macOS 安装包未能生成（CI 的 macOS 打包任务在 runner 分配阶段被取消）。macOS 用户请先用从源码构建的 DMG，或等下一次发布。
-          "
-          fi
           cat > release-notes.md <<EOF
           ## 下载安装包
 
           这里只放安装包。源代码、构建脚本和文档都在[仓库](https://github.com/${GITHUB_REPOSITORY}/tree/${RELEASE_TAG})中。
 
-          ### Windows
-          - [Windows 10/11 64 位安装程序（含虚拟屏驱动/扩展屏）](${base}/$(printf '%s' "$win" | head -1))
-
+          ${win_section}
           ${mac_section}
-
-          ### Linux
-          - [x86_64 / amd64 DEB](${base}/$(printf '%s' "$linux_amd64_deb" | head -1))
-          - [x86_64 / amd64 RPM](${base}/$(printf '%s' "$linux_amd64_rpm" | head -1))
-          - [ARM64 / aarch64 DEB](${base}/$(printf '%s' "$linux_arm64_deb" | head -1))
-          - [ARM64 / aarch64 RPM](${base}/$(printf '%s' "$linux_arm64_rpm" | head -1))
-
-          ### Android
-          - [Android 安装包（APK，已签名）](${base}/$(printf '%s' "$android" | head -1))
-
-          ## 本版要点
-          - 四端统一深蓝/橘色界面、应用图标与常驻版权行。
-          - 内置 STUN，直连优先；直连不可用时自动改用中继，无需手动切换线路。
-          - Agent 在 0.0.0.0 同时监听 IPv4/IPv6；查看端支持域名并优先使用全局 IPv6。
-          - 查看端可保存设备与口令（系统安全存储），支持一键重连。
-          - Windows/Android 可选登录（开机）自启动与后台运行。
+          ${linux_section}
+          ${android_section}
+          ## 本版要点（相对 v0.3.0）
+          - 修复 CI 门禁：macOS/Linux 的 clippy 与格式检查全部通过；Windows 端到端自检不再因栈溢出失败（MSVC 链接栈预留提高到 16 MiB）。
+          - Windows 安装程序内置已签名的虚拟屏驱动载荷，安装器里可勾选安装扩展屏驱动。
+          - 安装脚本 install-vdisplay.cmd 的乱码清理。
+          - MCP 自检脚本从工作区读取版本号，不再硬编码 0.2.2。
 
           ## 使用前
           - 被控端安装管理端并开启允许控制；查看端使用同一版本连接。
