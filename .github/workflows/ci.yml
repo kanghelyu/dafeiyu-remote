@@ -16,6 +16,9 @@ jobs:
   build-test:
     name: build & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # macOS 公共 runner 经常排不上队而被 GitHub 取消，取消（cancelled）不是代码问题；
+    # 这里给它单独的截止时间，超时后包成失败（而不是无限排队）。真实失败仍然变红。
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || 120 }}
     strategy:
       fail-fast: false
       matrix:

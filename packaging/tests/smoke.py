@@ -54,10 +54,13 @@ def check_workflow() -> None:
     assert "push" in workflow["on"] and "workflow_dispatch" in workflow["on"]
     jobs = workflow["jobs"]
     assert {"build", "windows-installer", "linux-packages", "macos-installers", "android", "publish"} <= jobs.keys()
-    # 发布只等「四个架构的构建」本身：安装包任务（Windows Inno、macOS PKG/DMG、Linux
-    # deb/rpm、Android APK）都可能是 runner 分配失败或外网限流导致的偶发失败，缺失的
-    # 平台由发布说明如实说明，不能让整个发布静默取消。
-    assert set(jobs["publish"]["needs"]) == {"build"}
+    # 发布等的是安装包任务而不是 build：build 的 macOS 成员常因 runner 排队被取消，
+    # 而 needs 里只要有一个成员被取消，succeeded() 就判失败，发布会被无声跳过。
+    # 安装包任务（Windows Inno、macOS PKG/DMG、Linux deb/rpm、Android APK）自己可能
+    # 偶发失败，缺失的平台由发布说明如实说明，不能让整个发布静默取消。
+    assert set(jobs["publish"]["needs"]) == {"windows-installer", "linux-packages", "macos-installers", "android"}
+    assert "!cancelled()" in jobs["publish"]["if"]
+    assert "needs.build" not in jobs["publish"]["if"]
     targets = {item["target"] for item in jobs["build"]["strategy"]["matrix"]["include"]}
     assert targets == {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-apple-darwin", "aarch64-apple-darwin"}
     text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -66,7 +69,6 @@ def check_workflow() -> None:
     assert "files: release-assets/*" in text and "body_path: release-notes.md" in text
     # 资产按架构成对出现（deb/rpm/PKG/DMG），阶段化步骤不再假设固定件数。
     assert '[ "$count" -ge 1 ]' in text
-    assert "macos-installers" not in jobs["publish"]["needs"] 
     # 发布说明必须能自行说明缺失的平台，而不是断言某个安装包一定存在。
     assert 'section() {' in text and "本次 macOS 安装包没有生成" in text
     assert "require_asset" not in text
