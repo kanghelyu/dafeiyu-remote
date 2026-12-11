@@ -505,7 +505,17 @@ fn main() -> Result<()> {
         .context("创建命令行工作线程失败")?;
     match dispatcher.join() {
         Ok(result) => result,
-        Err(_) => anyhow::bail!("命令行工作线程异常终止"),
+        Err(panic) => {
+            // 这个峥阑只为了让命令主体跑在大栈线程上；真正的崩溃内容必须原样
+            // 传给宿主（包括栈溢出这类不带消息的 panic），否则会丢掉根因。
+            match panic.downcast_ref::<String>() {
+                Some(message) => anyhow::bail!("{message}"),
+                None => match panic.downcast_ref::<&str>() {
+                    Some(message) => anyhow::bail!("{message}"),
+                    None => std::panic::resume_unwind(panic),
+                },
+            }
+        }
     }
 }
 
