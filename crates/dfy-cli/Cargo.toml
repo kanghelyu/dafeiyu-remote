@@ -1,5 +1,6 @@
 [package]
 name = "dfy-cli"
+build = "build.rs"
 description = "dfy command line: key generation, QUIC demo agent/client, end-to-end selftest"
 version.workspace = true
 edition.workspace = true
