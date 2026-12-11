@@ -20,7 +20,9 @@ jobs:
     # 这里给它单独的截止时间，超时后包成失败（而不是无限排队）。真实失败仍然变红。
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || 120 }}
     strategy:
-      fail-fast: false
+      # 任一成员失败就取消其余成员：宁可快速标红，也不让 ubuntu/windows 在一个
+      # 已经失败的提交上浪费 40 分钟以上的公共 runner 额度。
+      fail-fast: true
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
