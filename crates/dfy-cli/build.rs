@@ -7,6 +7,13 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rustc-link-arg-bins=-Wl,--stack,16777216");
+        // GNU（x86_64-w64-mingw32-gcc）要 `-Wl,--stack,N`，MSVC（CI 的
+        // windows-latest）要 `/STACK:N`；两者互不识别对方的写法，所以按目标的链接器分开。
+        let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        if msvc {
+            println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+        } else {
+            println!("cargo:rustc-link-arg-bins=-Wl,--stack,16777216");
+        }
     }
 }
