@@ -325,8 +325,8 @@ jobs:
         with:
           ref: ${{ github.event.inputs.tag || github.ref_name }}
       # 构建成员可能因为 macOS runner 排不上队而被取消，此时没有二进制可打包；
-      # 用 download-artifact 的清单模式（pattern + merge-multiple）一步完成，
-      # 产物缺失时给出明确错误而不是零散的 artifact not found。
+      # 用 download-artifact 的清单模式（pattern + merge-multiple）一次拿到该目标的
+      # 归档与 Manager。产物缺失时给出明确错误，而不是零散的 artifact not found。
       - uses: actions/download-artifact@v4
         with:
           pattern: dafeiyu-*-${{ matrix.target }}
@@ -334,19 +334,18 @@ jobs:
           merge-multiple: true
       - name: 解压 macOS 二进制
         run: |
-          if ! ls archive-files/dafeiyu-*.tar.gz >/dev/null 2>&1; then
+          shopt -s nullglob
+          archives=(archive-files/*.tar.gz)
+          managers=(archive-files/dfy-manager-*)
+          if [ "${#archives[@]}" -eq 0 ] || [ "${#managers[@]}" -eq 0 ]; then
             echo "::error::没有拿到 ${{ matrix.target }} 的构建产物（构建任务可能被取消），无法打包 macOS 安装包"
+            ls -lR archive-files
             exit 1
           fi
           mkdir -p binaries
-          tar -xzf archive-files/dafeiyu-*.tar.gz -C binaries
-          if [ -f "archive-files/dfy-manager-${{ matrix.target }}" ]; then
-            cp "archive-files/dfy-manager-${{ matrix.target }}" binaries/dfy-manager
-            chmod 0755 binaries/dfy-manager
-          else
-            echo "::error::没有拿到 ${{ matrix.target }} 的 dfy-manager 构建产物，无法打包 macOS 安装包"
-            exit 1
-          fi
+          tar -xzf "${archives[0]}" -C binaries
+          cp "${managers[0]}" binaries/dfy-manager
+          chmod 0755 binaries/dfy-manager
       - name: 构建可选签名/公证的 PKG 与 DMG
         shell: bash
         env:
