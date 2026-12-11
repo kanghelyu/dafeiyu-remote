@@ -141,6 +141,7 @@ jobs:
     name: Windows Inno Setup installer
     needs: build
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -181,13 +182,20 @@ jobs:
             --vdisplay-dir packaging/windows/vdisplay-driver
       - name: 校验 Windows 安装、覆盖升级与卸载清理
         shell: pwsh
+        timeout-minutes: 15
+        env:
+          # Inno Setup 的静默安装/卸载会尝试拉起子进程（含 mshta 展示信息页）；
+          # CI 的非交互会话里禁止这类对话框，避免步骤无限等待。
+          DSH_CI_SILENT_INSTALL: "1"
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "$env:RELEASE_TAG".TrimStart("v")
           $setup = (Get-Item "dist/dafeiyu-$ver-windows-x86_64-setup.exe").FullName
           $app = "C:\dfy-install-test"
           $reg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{9DB56B13-75D0-4D95-A0E7-DF9E6294B984}_is1"
-          $p1 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$app" -Wait -PassThru
+          # 安装用的开关：/SP- 去掉完成提示页，/SUPPRESSMSGBOXES 让任何错误直接失败而不是弹窗等待。
+          $silent = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-")
+          $p1 = Start-Process -FilePath $setup -ArgumentList ($silent + @("/DIR=$app")) -Wait -PassThru
           if ($p1.ExitCode -ne 0) { throw "Initial install failed: $($p1.ExitCode)" }
           & "$app\dfy.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "dfy.exe --version failed" }
@@ -200,9 +208,9 @@ jobs:
           if ($lic -notmatch "PolyForm Noncommercial License 1.0.0") { throw "LICENSE mismatch" }
           $props = Get-ItemProperty $reg
           if ($props.DisplayVersion -ne $ver) { throw "DisplayVersion mismatch: $($props.DisplayVersion)" }
-          $p2 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$app" -Wait -PassThru
+          $p2 = Start-Process -FilePath $setup -ArgumentList ($silent + @("/DIR=$app")) -Wait -PassThru
           if ($p2.ExitCode -ne 0) { throw "In-place upgrade install failed: $($p2.ExitCode)" }
-          $p3 = Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          $p3 = Start-Process -FilePath "$app\unins000.exe" -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
           if ($p3.ExitCode -ne 0) { throw "Uninstall failed: $($p3.ExitCode)" }
           Start-Sleep -Seconds 3
           foreach ($f in @("dfy.exe","dfy-relay.exe","dfy-manager.exe")) {
@@ -287,6 +295,7 @@ jobs:
     name: macOS ${{ matrix.arch }} PKG/DMG
     needs: build
     runs-on: macos-15
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -387,7 +396,7 @@ jobs:
 
   publish:
     name: 发布 GitHub Release
-    needs: [build, windows-installer, linux-packages, macos-installers, android]
+    needs: [build, windows-installer, linux-packages, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -403,17 +412,29 @@ jobs:
           set -euo pipefail
           version="${RELEASE_TAG#v}"
           mkdir -p release-assets
-          cp artifacts/dafeiyu-${version}-windows-x86_64-setup*.exe release-assets/
-          if [ -f "artifacts/dafeiyu-${version}-windows-x86_64-setup.exe" ]; then
+          stage() {
+            local pattern="$1"
+            local -a matches
+            mapfile -t matches < <(find artifacts -maxdepth 1 -type f -name "$pattern" -printf '%f\n')
+            if [ "${#matches[@]}" -eq 1 ]; then
+              cp "artifacts/${matches[0]}" release-assets/
+            else
+              echo "skip ${pattern}（匹配 ${#matches[@]} 个文件）" >&2
+            fi
+          }
+          stage "dafeiyu-${version}-windows-x86_64-setup*.exe"
+          stage "dafeiyu_${version}_*.deb"
+          stage "dafeiyu-${version}-*.rpm"
+          stage "dafeiyu-${version}-macos-*.pkg"
+          stage "dafeiyu-${version}-macos-*.dmg"
+          stage "dafeiyu-${version}-release.apk"
+          if [ -f "release-assets/dafeiyu-${version}-windows-x86_64-setup.exe" ] && \
+             [ -f "release-assets/dafeiyu-${version}-windows-x86_64-setup-with-driver.exe" ]; then
             rm -f "release-assets/dafeiyu-${version}-windows-x86_64-setup.exe"
           fi
-          cp artifacts/dafeiyu_${version}_*.deb release-assets/
-          cp artifacts/dafeiyu-${version}-*.rpm release-assets/
-          cp artifacts/dafeiyu-${version}-macos-*.pkg release-assets/
-          cp artifacts/dafeiyu-${version}-macos-*.dmg release-assets/
-          cp artifacts/dafeiyu-${version}-release.apk release-assets/
           count="$(find release-assets -maxdepth 1 -type f | wc -l)"
-          [ "$count" -eq 10 ] || { echo "expected 10 installers, found $count" >&2; exit 1; }
+          echo "release-assets 共 ${count} 个安装包"
+          [ "$count" -ge 1 ] || { echo "没有任何安装包可发布" >&2; exit 1; }
 
       - name: 生成直链发布说明
         shell: bash
@@ -422,11 +443,20 @@ jobs:
           version="${RELEASE_TAG#v}"
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
           find_asset() {
+            # 可选资产：恰好一个时输出文件名，否则输出空（macOS 打包任务可能因
+            # runner 分配失败而缺失，此时发布说明对应小节隐藏）。
             local pattern="$1"
             local -a matches
             mapfile -t matches < <(find artifacts -maxdepth 1 -type f -name "$pattern" -printf '%f\n')
-            [ "${#matches[@]}" -eq 1 ] || { echo "expected one asset matching $pattern, found ${#matches[@]}" >&2; return 1; }
-            printf '%s\n' "${matches[0]}"
+            if [ "${#matches[@]}" -eq 1 ]; then
+              printf '%s\n' "${matches[0]}"
+            fi
+          }
+          require_asset() {
+            local value="$1"
+            local label="$2"
+            [ -n "$value" ] || { echo "missing expected installer: $label" >&2; exit 1; }
+            printf '%s\n' "$value"
           }
           win="$(find_asset "dafeiyu-${version}-windows-x86_64-setup*.exe")"
           linux_amd64_deb="$(find_asset "dafeiyu_${version}_amd64.deb")"
@@ -438,10 +468,28 @@ jobs:
           mac_arm_pkg="$(find_asset "dafeiyu-${version}-macos-arm64-*.pkg")"
           mac_arm_dmg="$(find_asset "dafeiyu-${version}-macos-arm64-*.dmg")"
           android="$(find_asset "dafeiyu-${version}-release.apk")"
-          for asset in "$win" "$linux_amd64_deb" "$linux_arm64_deb" "$linux_amd64_rpm" "$linux_arm64_rpm" \
-                       "$mac_x86_pkg" "$mac_x86_dmg" "$mac_arm_pkg" "$mac_arm_dmg" "$android"; do
-            [ -n "$asset" ] || { echo "missing expected installer" >&2; exit 1; }
-          done
+          win="$(require_asset "$win" "windows setup")"
+          linux_amd64_deb="$(require_asset "$linux_amd64_deb" "linux amd64 deb")"
+          linux_arm64_deb="$(require_asset "$linux_arm64_deb" "linux arm64 deb")"
+          linux_amd64_rpm="$(require_asset "$linux_amd64_rpm" "linux x86_64 rpm")"
+          linux_arm64_rpm="$(require_asset "$linux_arm64_rpm" "linux aarch64 rpm")"
+          android="$(require_asset "$android" "android apk")"
+
+          mac_section=""
+          if [ -n "$mac_arm_dmg" ] && [ -n "$mac_x86_dmg" ]; then
+            mac_section="### macOS
+
+          - [Apple 芯片（M1/M2/M3/M4）DMG](${base}/${mac_arm_dmg})
+          - [Apple 芯片 PKG 安装包](${base}/${mac_arm_pkg})
+          - [Intel 芯片 DMG](${base}/${mac_x86_dmg})
+          - [Intel 芯片 PKG 安装包](${base}/${mac_x86_pkg})
+          "
+          else
+            mac_section="### macOS
+
+          本次 macOS 安装包未能生成（CI 的 macOS 打包任务在 runner 分配阶段被取消）。macOS 用户请先用从源码构建的 DMG，或等下一次发布。
+          "
+          fi
           cat > release-notes.md <<EOF
           ## 下载安装包
 
@@ -450,11 +498,7 @@ jobs:
           ### Windows
           - [Windows 10/11 64 位安装程序（含虚拟屏驱动/扩展屏）](${base}/${win})
 
-          ### macOS
-          - [Apple 芯片（M1/M2/M3/M4）DMG](${base}/${mac_arm_dmg})
-          - [Apple 芯片 PKG 安装包](${base}/${mac_arm_pkg})
-          - [Intel 芯片 DMG](${base}/${mac_x86_dmg})
-          - [Intel 芯片 PKG 安装包](${base}/${mac_x86_pkg})
+          ${mac_section}
 
           ### Linux
           - [x86_64 / amd64 DEB](${base}/${linux_amd64_deb})
