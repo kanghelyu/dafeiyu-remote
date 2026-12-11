@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-android"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "dfy-proto",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-audio"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-clipboard"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-files"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "dfy-proto",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-lifecycle"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "dfy-vdisplay",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-manager"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1452,21 +1452,21 @@ dependencies = [
 
 [[package]]
 name = "dfy-mcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "dfy-mcp-qa"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "dfy-p2p"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -1476,18 +1476,18 @@ dependencies = [
 
 [[package]]
 name = "dfy-path"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "dfy-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "prost",
 ]
 
 [[package]]
 name = "dfy-relay"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-relay-profiles"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "dfy-relay",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-secrets"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-session"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "dfy-capture",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-transport"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "dfy-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ab_glyph",
  "anyhow",

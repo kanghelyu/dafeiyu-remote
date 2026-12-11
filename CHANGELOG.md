@@ -28,6 +28,25 @@
 - Linux 查看端 GUI 事件循环线程约束、macOS 钥匙串写入属性字典、若干 UI 乱码字面量。
 - Windows Bye 送达（收到对端 Bye 后再关闭连接）。
 
+## [v0.3.1] - 2026-12-11
+
+### CI 修复（发布流水线恢复全绿）
+- macOS / Linux 的 `cargo clippy --workspace --all-targets -D warnings` 门禁：
+  虚拟屏接管诊断与 DXGI 等待逻辑按 `cfg(windows)` 收敛；`manager_close` 的
+  私有关闭帧常量按 `windows/test` 收敛；`dfy-manager` 的
+  `add_manager_viewer_lifetime_args` 与其测试仅 Windows 编译；`dfy-secrets`
+  的 `boolean()` 参数改为 `_value`；`dfy-ui` 去掉多余 `as u32`；
+  `QualityPreset` 改用 `#[derive(Default)]`；删除未使用的
+  `restart_via_bundle`/`launch_self_when_ready`。
+- Windows CI 的 `End-to-end selftest`：修复 `STATUS_STACK_OVERFLOW`。
+  `crates/dfy-cli/build.rs` 给 `dfy` 可执行文件预留 16 MiB 线程栈
+  （MSVC `/STACK:`，GNU `-Wl,--stack,`），并把命令主体的构造与执行整体放到
+  64 MiB 自定义栈线程里，`main` 只保留最小胶水。
+- `crates/dfy-cli/tests/mcp_stdio_smoke.py` 改为从工作区 `Cargo.toml`
+  读取版本号，发版后不再需要手改断言。
+- `packaging/windows/install-vdisplay.cmd` 清除残留乱码；Windows 安装包由
+  `build-installer.sh --vdisplay-dir` 直接携带已签名的虚拟屏驱动。
+
 ## [v0.3.0] - 2026-12-11
 
 首个「可安装、可开箱使用」的正式版本：四端实机验收，Windows 提供真正的扩展屏。
