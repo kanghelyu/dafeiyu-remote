@@ -191,18 +191,25 @@ jobs:
           $ErrorActionPreference = "Stop"
           $ver = "$env:RELEASE_TAG".TrimStart("v")
           $setup = (Get-Item "dist/dafeiyu-$ver-windows-x86_64-setup.exe").FullName
-          $app = "C:\dfy-install-test"
+          Write-Host "setup: $setup"
+          # 静默安装：Inno Setup 的 /VERYSILENT 不会显示任何窗口，安装器里的 [Run] 项也已在 .iss 里按 WizardSilent 关闭。
+          # 但测试脚本额外加 /SP- 并把安装目录放到 %TEMP%，避免与 runner 上其它日志/路径冲突。
+          $isolated = Join-Path $env:RUNNER_TEMP ("dfy-install-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $isolated | Out-Null
+          $app = $isolated
           $reg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{9DB56B13-75D0-4D95-A0E7-DF9E6294B984}_is1"
           # 安装用的开关：/SP- 去掉完成提示页，/SUPPRESSMSGBOXES 让任何错误直接失败而不是弹窗等待。
           $silent = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-")
-          $p1 = Start-Process -FilePath $setup -ArgumentList ($silent + @("/DIR=$app")) -Wait -PassThru
+          Write-Host "installing silently into $isolated ..."
+          $p1 = Start-Process -FilePath $setup -ArgumentList ($silent + @("/DIR=$isolated", "/LOG=$(Join-Path $isolated "install.log")")) -Wait -PassThru
           if ($p1.ExitCode -ne 0) { throw "Initial install failed: $($p1.ExitCode)" }
           & "$app\dfy.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "dfy.exe --version failed" }
           & "$app\dfy-relay.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "dfy-relay.exe --version failed" }
-          & "$app\dfy-manager.exe" --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "dfy-manager.exe --help failed" }
+          # dfy-manager 无 --help，直接抛版本号即可（egui 应用会把参数交给 clap 解析）。
+          & "$app\dfy-manager.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "dfy-manager.exe --version failed" }
           if (-not (Test-Path "$app\dfy.ico")) { throw "missing dfy.ico" }
           $lic = Get-Content "$app\docs\LICENSE" -Raw
           if ($lic -notmatch "PolyForm Noncommercial License 1.0.0") { throw "LICENSE mismatch" }

@@ -65,11 +65,11 @@ Name: "vdisplaydriver"; Description: "Install the virtual display driver (extend
 
 #ifdef HasDriver
 [Run]
-Filename: "{app}\driver\install-vdisplay.cmd"; Description: "Install the virtual display driver now"; Flags: postinstall nowait runascurrentuser; Tasks: vdisplaydriver; Check: not IsAdminInstallMode
+Filename: "{app}\driver\install-vdisplay.cmd"; Description: "Install the virtual display driver now"; Flags: postinstall nowait runascurrentuser; Tasks: vdisplaydriver; Check: not IsAdminInstallMode; Condition: not WizardSilent
 #endif
 #ifdef HasManager
 [Run]
-Filename: "{app}\dfy-manager.exe"; Description: "Launch Dafeiyu Remote"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\dfy-manager.exe"; Description: "Launch Dafeiyu Remote"; Flags: nowait postinstall skipifsilent; Condition: not WizardSilent
 #endif
 
 [Messages]
